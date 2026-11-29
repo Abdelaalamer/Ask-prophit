@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>شاشة الحضور</title>
+<script src="config.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<style>
+  :root { --bg:#0F766E; --ink:#fff; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink); font-family:system-ui,-apple-system,Tahoma,sans-serif;
+         display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:16px; }
+  #qr { background:#fff; padding:20px; border-radius:20px; }
+  #qr img, #qr canvas { width:min(70vw,70vh) !important; height:auto !important; }
+  .clock { font-size:48px; font-weight:700; margin:8px 0; font-variant-numeric:tabular-nums; }
+  .bar { width:min(70vw,70vh); height:8px; background:rgba(255,255,255,.25); border-radius:4px; margin-top:16px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:#fff; transition:width 1s linear; }
+  #err { color:#FDE68A; margin-top:12px; }
+</style>
+</head>
+<body>
+  <div class="clock" id="clock"></div>
+  <div>امسح الرمز من تطبيق الحضور</div>
+  <div id="qr" style="margin-top:16px"></div>
+  <div class="bar"><i id="bar"></i></div>
+  <div id="err"></div>
+<script>
+const key = new URLSearchParams(location.search).get('key') || '';
+const qr = new QRCode(document.getElementById('qr'), { width: 512, height: 512, correctLevel: QRCode.CorrectLevel.M });
+let current = '', left = 0, win = 30;
+
+async function load() {
+  try {
+    const r = await fetch(window.ATT_API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'kiosk', key }) }).then(r => r.json());
+    if (!r.ok) { document.getElementById('err').textContent = r.msg; return; }
+    document.getElementById('err').textContent = '';
+    if (r.code !== current) { current = r.code; qr.makeCode(r.code); }
+    left = r.secondsLeft; win = r.window;
+  } catch (e) { document.getElementById('err').textContent = 'لا يوجد اتصال بالإنترنت'; }
+}
+
+setInterval(() => {
+  document.getElementById('clock').textContent = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  left--;
+  document.getElementById('bar').style.width = Math.max(0, left / win * 100) + '%';
+  if (left <= 0) load();
+}, 1000);
+setInterval(load, 15000); // resync
+load();
+// keep screen awake where supported
+if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(() => {});
+</script>
+</body>
+</html>
