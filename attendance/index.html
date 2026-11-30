@@ -142,12 +142,26 @@ $('regBtn').onclick = async () => {
   $('regBtn').disabled = false;
 };
 
+// The first fix on phones is often coarse (cell tower, 1000m+). Keep listening
+// for up to 25s and use the most accurate reading; stop early once it's good.
 function getLocation() {
   return new Promise((res, rej) => {
     if (!navigator.geolocation) return rej(new Error('الجهاز لا يدعم تحديد الموقع'));
-    navigator.geolocation.getCurrentPosition(res, err => {
-      rej(new Error(err.code === 1 ? 'يجب السماح للتطبيق باستخدام الموقع من الإعدادات' : 'تعذر تحديد الموقع. فعّل GPS وحاول مرة أخرى'));
-    }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+    let best = null, done = false;
+    const finish = () => {
+      if (done) return; done = true;
+      navigator.geolocation.clearWatch(id); clearTimeout(t);
+      best ? res(best) : rej(new Error('تعذر تحديد الموقع. فعّل GPS وحاول مرة أخرى'));
+    };
+    const id = navigator.geolocation.watchPosition(p => {
+      if (!best || p.coords.accuracy < best.coords.accuracy) best = p;
+      msg('جاري تحديد موقعك… الدقة الحالية ' + Math.round(best.coords.accuracy) + 'م');
+      if (best.coords.accuracy <= 30) finish();
+    }, err => {
+      if (err.code === 1) { done = true; navigator.geolocation.clearWatch(id); clearTimeout(t);
+        return rej(new Error('يجب السماح للتطبيق باستخدام الموقع من الإعدادات')); }
+    }, { enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
+    const t = setTimeout(finish, 25000);
   });
 }
 
