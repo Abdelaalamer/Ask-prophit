@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>بصمة الحضور</title>
+<title>Attendance</title>
 <meta name="theme-color" content="#0F766E">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="الحضور">
+<meta name="apple-mobile-web-app-title" content="Attendance">
 <link rel="apple-touch-icon" href="icon-180.png">
 <link rel="manifest" href="manifest.webmanifest">
 <script src="config.js"></script>
@@ -42,37 +42,37 @@
 </head>
 <body>
 <main>
-  <h1>بصمة الحضور</h1>
+  <h1>Attendance</h1>
   <div class="muted" id="who">—</div>
 
   <section id="regView" class="card hidden">
-    <div class="muted">أول مرة فقط: سيتم ربط هذا الجوال بحسابك، ولن تستطيع البصمة من جوال آخر.</div>
-    <label for="code">رقم الموظف</label>
+    <div class="muted">First time only: this phone will be linked to your account. You won't be able to check in from another phone.</div>
+    <label for="code">Employee ID</label>
     <input id="code" inputmode="numeric" autocomplete="off">
-    <label for="pin">الرمز السري (PIN)</label>
+    <label for="pin">PIN</label>
     <input id="pin" type="password" inputmode="numeric" autocomplete="off">
-    <button id="regBtn">ربط الجوال</button>
+    <button id="regBtn">Link this phone</button>
   </section>
 
   <section id="punchView" class="card hidden">
     <div class="clock" id="clock">--:--</div>
     <div class="muted" style="text-align:center" id="date"></div>
     <div class="card" style="margin-top:14px">
-      <div class="row"><span>الحضور اليوم</span><b id="inT">—</b></div>
-      <div class="row"><span>الانصراف</span><b id="outT">—</b></div>
+      <div class="row"><span>Check-in today</span><b id="inT">—</b></div>
+      <div class="row"><span>Check-out</span><b id="outT">—</b></div>
     </div>
-    <button id="inBtn">تسجيل حضور</button>
-    <button id="outBtn" class="out">تسجيل انصراف</button>
+    <button id="inBtn">Check In</button>
+    <button id="outBtn" class="out">Check Out</button>
   </section>
 
   <div id="msg"></div>
 </main>
 
 <div id="scan">
-  <p>وجّه الكاميرا على رمز QR في شاشة المكتب</p>
+  <p>Point the camera at the QR code on the office screen</p>
   <video id="video" playsinline muted></video>
   <canvas id="cv" class="hidden"></canvas>
-  <button id="cancelScan">إلغاء</button>
+  <button id="cancelScan">Cancel</button>
 </div>
 
 <script>
@@ -112,13 +112,13 @@ let state = { code: store.get('att_code'), requireQr: false };
 
 function tick() {
   const n = new Date();
-  $('clock').textContent = n.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
-  $('date').textContent = n.toLocaleDateString('ar-EG', { weekday: 'long', day: 'numeric', month: 'long' });
+  $('clock').textContent = n.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  $('date').textContent = n.toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' });
 }
 setInterval(tick, 1000); tick();
 
 async function refresh() {
-  if (!state.code) { show('reg'); $('who').textContent = 'غير مسجل'; return; }
+  if (!state.code) { show('reg'); $('who').textContent = 'Not registered'; return; }
   try {
     const r = await call({ action: 'status', code: state.code });
     if (!r.ok) { show('reg'); $('code').value = state.code; msg(r.msg, 'bad'); return; }
@@ -127,18 +127,18 @@ async function refresh() {
     $('inT').textContent = r.checkIn || '—';
     $('outT').textContent = r.checkOut || '—';
     show('punch');
-  } catch (e) { show('punch'); msg('تعذر الاتصال بالخادم. تأكد من الإنترنت.', 'bad'); }
+  } catch (e) { show('punch'); msg('Cannot reach the server. Check your internet connection.', 'bad'); }
 }
 
 $('regBtn').onclick = async () => {
   const code = $('code').value.trim(), pin = $('pin').value.trim();
-  if (!code || !pin) return msg('أدخل رقم الموظف والرمز', 'bad');
-  $('regBtn').disabled = true; msg('جاري الربط…');
+  if (!code || !pin) return msg('Enter your Employee ID and PIN', 'bad');
+  $('regBtn').disabled = true; msg('Linking…');
   try {
     const r = await call({ action: 'register', code, pin });
-    if (r.ok) { state.code = code; store.set('att_code', code); msg('تم ربط الجوال بنجاح', 'ok'); await refresh(); }
+    if (r.ok) { state.code = code; store.set('att_code', code); msg('Phone linked successfully', 'ok'); await refresh(); }
     else msg(r.msg, 'bad');
-  } catch (e) { msg('تعذر الاتصال بالخادم', 'bad'); }
+  } catch (e) { msg('Cannot reach the server', 'bad'); }
   $('regBtn').disabled = false;
 };
 
@@ -146,20 +146,20 @@ $('regBtn').onclick = async () => {
 // for up to 25s and use the most accurate reading; stop early once it's good.
 function getLocation() {
   return new Promise((res, rej) => {
-    if (!navigator.geolocation) return rej(new Error('الجهاز لا يدعم تحديد الموقع'));
+    if (!navigator.geolocation) return rej(new Error('This device does not support location'));
     let best = null, done = false;
     const finish = () => {
       if (done) return; done = true;
       navigator.geolocation.clearWatch(id); clearTimeout(t);
-      best ? res(best) : rej(new Error('تعذر تحديد الموقع. فعّل GPS وحاول مرة أخرى'));
+      best ? res(best) : rej(new Error('Could not get your location. Turn on GPS and try again'));
     };
     const id = navigator.geolocation.watchPosition(p => {
       if (!best || p.coords.accuracy < best.coords.accuracy) best = p;
-      msg('جاري تحديد موقعك… الدقة الحالية ' + Math.round(best.coords.accuracy) + 'م');
+      msg('Getting your location… current accuracy ' + Math.round(best.coords.accuracy) + ' m');
       if (best.coords.accuracy <= 30) finish();
     }, err => {
       if (err.code === 1) { done = true; navigator.geolocation.clearWatch(id); clearTimeout(t);
-        return rej(new Error('يجب السماح للتطبيق باستخدام الموقع من الإعدادات')); }
+        return rej(new Error('Please allow location access in your phone settings')); }
     }, { enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
     const t = setTimeout(finish, 25000);
   });
@@ -175,15 +175,15 @@ function scanQr() {
   return new Promise(async (res, rej) => {
     try {
       stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-    } catch (e) { return rej(new Error('يجب السماح باستخدام الكاميرا لمسح رمز QR')); }
+    } catch (e) { return rej(new Error('Please allow camera access to scan the QR code')); }
     const v = $('video'), cv = $('cv'), ctx = cv.getContext('2d', { willReadFrequently: true });
     v.srcObject = stream; await v.play();
     $('scan').style.display = 'flex'; scanning = true;
-    $('cancelScan').onclick = () => { stopScan(); rej(new Error('تم الإلغاء')); };
+    $('cancelScan').onclick = () => { stopScan(); rej(new Error('Cancelled')); };
     const t0 = Date.now();
     (function loop() {
       if (!scanning) return;
-      if (Date.now() - t0 > 60000) { stopScan(); return rej(new Error('انتهى وقت المسح')); }
+      if (Date.now() - t0 > 60000) { stopScan(); return rej(new Error('Scan timed out')); }
       if (v.readyState === v.HAVE_ENOUGH_DATA) {
         cv.width = v.videoWidth; cv.height = v.videoHeight;
         ctx.drawImage(v, 0, 0);
@@ -199,21 +199,21 @@ async function punch(type) {
   $('inBtn').disabled = $('outBtn').disabled = true;
   try {
     let qr = '';
-    if (state.requireQr) { msg('امسح رمز QR…'); qr = await scanQr(); }
-    msg('جاري تحديد موقعك…');
+    if (state.requireQr) { msg('Scan the QR code…'); qr = await scanQr(); }
+    msg('Getting your location…');
     const p = await getLocation();
-    msg('جاري التسجيل…');
+    msg('Saving…');
     const r = await call({ action: 'punch', type, code: state.code, qr,
       lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy });
     msg(r.msg, r.ok ? 'ok' : 'bad');
     if (r.ok) { if (navigator.vibrate) navigator.vibrate(120); refresh(); }
-  } catch (e) { msg(e.message || 'حدث خطأ', 'bad'); }
+  } catch (e) { msg(e.message || 'Something went wrong', 'bad'); }
   $('inBtn').disabled = $('outBtn').disabled = false;
 }
 $('inBtn').onclick = () => punch('IN');
 $('outBtn').onclick = () => punch('OUT');
 
-if (!API || API.indexOf('http') !== 0) msg('لم يتم ضبط رابط الخادم في config.js', 'bad');
+if (!API || API.indexOf('http') !== 0) msg('Server URL is not set in config.js', 'bad');
 else refresh();
 </script>
 </body>

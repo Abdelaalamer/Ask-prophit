@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>شاشة الحضور</title>
+<title>Attendance QR</title>
 <script src="config.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
@@ -20,7 +20,7 @@
 </head>
 <body>
   <div class="clock" id="clock"></div>
-  <div>امسح الرمز من تطبيق الحضور</div>
+  <div>Scan this code with the Attendance app</div>
   <div id="qr" style="margin-top:16px"></div>
   <div class="bar"><i id="bar"></i></div>
   <div id="err"></div>
@@ -37,11 +37,11 @@ async function load() {
     document.getElementById('err').textContent = '';
     if (r.code !== current) { current = r.code; qr.makeCode(r.code); }
     left = r.secondsLeft; win = r.window;
-  } catch (e) { document.getElementById('err').textContent = 'لا يوجد اتصال بالإنترنت'; }
+  } catch (e) { document.getElementById('err').textContent = 'No internet connection'; }
 }
 
 setInterval(() => {
-  document.getElementById('clock').textContent = new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  document.getElementById('clock').textContent = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   left--;
   document.getElementById('bar').style.width = Math.max(0, left / win * 100) + '%';
   if (left <= 0) load();

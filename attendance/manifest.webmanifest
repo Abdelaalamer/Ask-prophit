@@ -1,11 +1,11 @@
 {
- "name": "بصمة الحضور",
- "short_name": "الحضور",
+ "name": "Attendance",
+ "short_name": "Attendance",
  "start_url": "./index.html",
  "scope": "./",
  "display": "standalone",
- "dir": "rtl",
- "lang": "ar",
+ "dir": "ltr",
+ "lang": "en",
  "background_color": "#F4F7F6",
  "theme_color": "#0F766E",
  "icons": [

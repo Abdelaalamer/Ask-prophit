@@ -82,32 +82,32 @@ function doPost(e) {
 // First-time device binding: employee code + PIN + new random deviceId
 function register_(req) {
   const code = clean_(req.code), pin = clean_(req.pin), dev = clean_(req.deviceId);
-  if (!code || !pin || dev.length < 20) return { ok: false, msg: 'بيانات ناقصة' };
+  if (!code || !pin || dev.length < 20) return { ok: false, msg: 'Missing details' };
   const lock = LockService.getScriptLock(); lock.waitLock(20000);
   try {
     const emp = findEmployee_(code);
-    if (!emp || !emp.active) return { ok: false, msg: 'رقم الموظف غير مسجل أو موقوف' };
-    if (emp.pin !== pin) { log_(emp, 'REGISTER', 'REJECTED', 'رمز PIN خطأ', {}, req); return { ok: false, msg: 'رمز PIN غير صحيح' }; }
+    if (!emp || !emp.active) return { ok: false, msg: 'Employee ID not found or inactive' };
+    if (emp.pin !== pin) { log_(emp, 'REGISTER', 'REJECTED', 'Wrong PIN', {}, req); return { ok: false, msg: 'Incorrect PIN' }; }
     if (emp.device && emp.device !== dev) {
-      log_(emp, 'REGISTER', 'REJECTED', 'محاولة تسجيل من جوال آخر', {}, req);
-      return { ok: false, msg: 'حسابك مربوط بجوال آخر. راجع الإدارة لفك الربط.' };
+      log_(emp, 'REGISTER', 'REJECTED', 'Attempt from another phone', {}, req);
+      return { ok: false, msg: 'Your account is linked to another phone. Contact admin to reset it.' };
     }
     const other = findByDevice_(dev);
     if (other && other.code !== code) {
-      log_(emp, 'REGISTER', 'REJECTED', 'الجوال مربوط بالموظف ' + other.code, {}, req);
-      return { ok: false, msg: 'هذا الجوال مربوط بموظف آخر.' };
+      log_(emp, 'REGISTER', 'REJECTED', 'Phone already linked to employee ' + other.code, {}, req);
+      return { ok: false, msg: 'This phone is linked to another employee.' };
     }
     const sh = SS.getSheetByName('Employees');
     sh.getRange(emp.row, 4).setValue(dev);
     sh.getRange(emp.row, 6).setValue(new Date());
-    log_(emp, 'REGISTER', 'OK', 'تم ربط الجوال', {}, req);
+    log_(emp, 'REGISTER', 'OK', 'Phone linked', {}, req);
     return { ok: true, name: emp.name, requireQr: isTrue_(getSettings_().REQUIRE_QR) };
   } finally { lock.releaseLock(); }
 }
 
 function status_(req) {
   const emp = auth_(req);
-  if (!emp) return { ok: false, unbound: true, msg: 'الجوال غير مربوط بالحساب' };
+  if (!emp) return { ok: false, unbound: true, msg: 'Phone is not linked to this account' };
   const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
   const d = findDaily_(today, emp.code);
   return {
@@ -128,17 +128,17 @@ function punch_(req) {
     const emp = auth_(req);
     if (!emp) {
       const e2 = findEmployee_(clean_(req.code));
-      if (e2) log_(e2, type, 'REJECTED', 'جوال غير مربوط', geo, req);
-      return { ok: false, unbound: true, msg: 'هذا الجوال غير مربوط بحسابك. راجع الإدارة.' };
+      if (e2) log_(e2, type, 'REJECTED', 'Unlinked phone', geo, req);
+      return { ok: false, unbound: true, msg: 'This phone is not linked to your account. Contact admin.' };
     }
-    if (!isFinite(geo.lat) || !isFinite(geo.lng)) return reject_(emp, type, 'لا يوجد موقع', geo, req);
+    if (!isFinite(geo.lat) || !isFinite(geo.lng)) return reject_(emp, type, 'No location', geo, req);
     geo.dist = Math.round(haversine_(geo.lat, geo.lng, Number(s.OFFICE_LAT), Number(s.OFFICE_LNG)));
     if (!isFinite(geo.acc) || geo.acc > Number(s.MAX_ACCURACY_M))
-      return reject_(emp, type, 'دقة الموقع ضعيفة (' + Math.round(geo.acc) + 'م). فعّل GPS وحاول في مكان مفتوح.', geo, req);
+      return reject_(emp, type, 'Location accuracy too low (' + Math.round(geo.acc) + ' m). Turn on GPS / Precise Location and try near a window.', geo, req);
     if (geo.dist > Number(s.RADIUS_M))
-      return reject_(emp, type, 'أنت خارج نطاق مقر العمل (' + geo.dist + 'م)', geo, req);
+      return reject_(emp, type, 'You are outside the workplace area (' + geo.dist + ' m away)', geo, req);
     if (isTrue_(s.REQUIRE_QR) && !validQr_(geo.qr, s))
-      return reject_(emp, type, 'رمز QR غير صالح أو منتهي. امسح الرمز الظاهر على شاشة المكتب.', geo, req);
+      return reject_(emp, type, 'Invalid or expired QR code. Scan the code on the office screen.', geo, req);
 
     const now = new Date();
     const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
@@ -147,19 +147,19 @@ function punch_(req) {
     const sh = SS.getSheetByName('Daily');
 
     if (type === 'IN') {
-      if (d && d.in) return { ok: true, already: true, msg: 'حضورك مسجل مسبقاً الساعة ' + fmtTime_(d.in), time: fmtTime_(d.in) };
+      if (d && d.in) return { ok: true, already: true, msg: 'Already checked in at ' + fmtTime_(d.in), time: fmtTime_(d.in) };
       if (d) sh.getRange(d.row, 4).setValue(now);
       else sh.appendRow([today, emp.code, emp.name, now, '', '']);
     } else {
-      if (!d || !d.in) return reject_(emp, type, 'لا يوجد تسجيل حضور اليوم', geo, req);
-      if (d.out && now - d.out < gap) return { ok: true, already: true, msg: 'الانصراف مسجل الساعة ' + fmtTime_(d.out), time: fmtTime_(d.out) };
+      if (!d || !d.in) return reject_(emp, type, 'No check-in recorded today', geo, req);
+      if (d.out && now - d.out < gap) return { ok: true, already: true, msg: 'Check-out already recorded at ' + fmtTime_(d.out), time: fmtTime_(d.out) };
       const r = d.row;
       sh.getRange(r, 5).setValue(now);
       sh.getRange(r, 6).setValue(Math.round((now - d.in) / 36e5 * 100) / 100);
     }
     sh.getRange('D:E').setNumberFormat('hh:mm');
     log_(emp, type, 'OK', '', geo, req);
-    return { ok: true, msg: (type === 'IN' ? 'تم تسجيل الحضور ' : 'تم تسجيل الانصراف ') + fmtTime_(now), time: fmtTime_(now) };
+    return { ok: true, msg: (type === 'IN' ? 'Checked in at ' : 'Checked out at ') + fmtTime_(now), time: fmtTime_(now) };
   } finally { lock.releaseLock(); }
 }
 
@@ -271,28 +271,28 @@ function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).se
 /* ---------------- admin tools (run from editor / menu) ---------------- */
 
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu('الحضور')
-    .addItem('فك ربط جوال الموظف المحدد', 'unbindSelected')
-    .addItem('إرسال تقرير اليوم بالإيميل الآن', 'emailDailyReport')
-    .addItem('تفعيل التقرير اليومي التلقائي (11 مساءً)', 'installDailyEmail')
-    .addItem('عرض رابط شاشة QR', 'showKioskKey')
+  SpreadsheetApp.getUi().createMenu('Attendance')
+    .addItem('Reset phone for selected employee', 'unbindSelected')
+    .addItem('Email today\'s report now', 'emailDailyReport')
+    .addItem('Enable daily email report (11 PM)', 'installDailyEmail')
+    .addItem('Show QR screen link', 'showKioskKey')
     .addToUi();
 }
 
 // Select any cell in an employee's row on the Employees sheet, then run this
 function unbindSelected() {
   const sh = SS.getActiveSheet();
-  if (sh.getName() !== 'Employees') { SpreadsheetApp.getUi().alert('افتح ورقة Employees وحدد صف الموظف'); return; }
+  if (sh.getName() !== 'Employees') { SpreadsheetApp.getUi().alert('Open the Employees sheet and select the employee row'); return; }
   const r = sh.getActiveCell().getRow();
   if (r < 2) return;
   sh.getRange(r, 4).setValue('');
   sh.getRange(r, 6).setValue('');
-  SpreadsheetApp.getUi().alert('تم فك الربط. الموظف يقدر يسجل من جواله الجديد.');
+  SpreadsheetApp.getUi().alert('Phone reset. The employee can now register from the new phone.');
 }
 
 function showKioskKey() {
   SpreadsheetApp.getUi().alert('KIOSK_KEY = ' + getSettings_().KIOSK_KEY +
-    '\nافتح على شاشة المكتب:\n.../kiosk.html?key=' + getSettings_().KIOSK_KEY);
+    '\nOpen on the office screen:\n.../kiosk.html?key=' + getSettings_().KIOSK_KEY);
 }
 
 // Emails today's Daily rows as an .xlsx file
@@ -307,7 +307,7 @@ function emailDailyReport() {
   const present = new Set(rows.slice(1).map(r => String(r[1]).trim()));
   SS.getSheetByName('Employees').getDataRange().getValues().slice(1)
     .filter(e => isTrue_(e[4]) && !present.has(String(e[0]).trim()))
-    .forEach(e => rows.push([today, e[0], e[1], 'غائب', '', '']));
+    .forEach(e => rows.push([today, e[0], e[1], 'Absent', '', '']));
 
   const tmp = SpreadsheetApp.create('Attendance ' + today);
   const sh = tmp.getSheets()[0];
@@ -316,7 +316,7 @@ function emailDailyReport() {
   const url = 'https://docs.google.com/spreadsheets/d/' + tmp.getId() + '/export?format=xlsx';
   const blob = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } })
     .getBlob().setName('Attendance-' + today + '.xlsx');
-  MailApp.sendEmail(to, 'تقرير الحضور ' + today, 'مرفق تقرير الحضور والانصراف لليوم.', { attachments: [blob] });
+  MailApp.sendEmail(to, 'Attendance report ' + today, 'Attached is today\'s attendance report.', { attachments: [blob] });
   DriveApp.getFileById(tmp.getId()).setTrashed(true);
 }
 
