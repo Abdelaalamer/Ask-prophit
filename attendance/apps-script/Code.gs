@@ -20,6 +20,7 @@ const DEFAULT_SETTINGS = [
   ['RADIUS_M', '150', 'Allowed distance from office in meters'],
   ['MAX_ACCURACY_M', '100', 'Reject if GPS accuracy is worse than this'],
   ['REQUIRE_QR', 'FALSE', 'TRUE = employee must scan the rotating QR on the office screen'],
+  ['QR_MAX_ACCURACY_M', '3000', 'When QR is on, accept coarse location up to this'],
   ['QR_WINDOW_SEC', '30', 'QR code changes every N seconds'],
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
   ['ADMIN_EMAIL', '', 'Daily Excel report goes here (optional)'],
@@ -133,12 +134,19 @@ function punch_(req) {
     }
     if (!isFinite(geo.lat) || !isFinite(geo.lng)) return reject_(emp, type, 'No location', geo, req);
     geo.dist = Math.round(haversine_(geo.lat, geo.lng, Number(s.OFFICE_LAT), Number(s.OFFICE_LNG)));
-    if (!isFinite(geo.acc) || geo.acc > Number(s.MAX_ACCURACY_M))
-      return reject_(emp, type, 'Location accuracy too low (' + Math.round(geo.acc) + ' m). Turn on GPS / Precise Location and try near a window.', geo, req);
-    if (geo.dist > Number(s.RADIUS_M))
-      return reject_(emp, type, 'You are outside the workplace area (' + geo.dist + ' m away)', geo, req);
-    if (isTrue_(s.REQUIRE_QR) && !validQr_(geo.qr, s))
+    // With QR on, the scan itself proves presence, so iPhone's coarse
+    // "approximate" location (~1400 m) is tolerated up to QR_MAX_ACCURACY_M.
+    const useQr = isTrue_(s.REQUIRE_QR);
+    if (useQr && !validQr_(geo.qr, s))
       return reject_(emp, type, 'Invalid or expired QR code. Scan the code on the office screen.', geo, req);
+    const maxAcc = useQr ? Number(s.QR_MAX_ACCURACY_M || 3000) : Number(s.MAX_ACCURACY_M);
+    if (!isFinite(geo.acc) || geo.acc > maxAcc)
+      return reject_(emp, type, 'Location accuracy too low (' + Math.round(geo.acc) + ' m). ' +
+        (geo.acc > 1000 ? 'Your phone is sending approximate location. iPhone: Settings > Privacy & Security > Location Services > Safari Websites > turn Precise Location OFF then ON, then restart the phone.'
+                        : 'Turn on GPS and try near a window.'), geo, req);
+    const allowed = Number(s.RADIUS_M) + (useQr ? Math.round(geo.acc) : 0);
+    if (geo.dist > allowed)
+      return reject_(emp, type, 'You are outside the workplace area (' + geo.dist + ' m away)', geo, req);
 
     const now = new Date();
     const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
