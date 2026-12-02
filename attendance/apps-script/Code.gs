@@ -8,7 +8,7 @@ const SS = SpreadsheetApp.getActive();
 const TZ = () => SS.getSpreadsheetTimeZone();
 
 const HEADERS = {
-  Employees: ['Code', 'Name', 'PIN', 'DeviceID', 'Active', 'BoundAt'],
+  Employees: ['Code', 'Name', 'PIN', 'DeviceID', 'Active', 'BoundAt', 'SelfRelinks'],
   Log: ['Timestamp', 'Date', 'Time', 'Code', 'Name', 'Type', 'Result', 'Reason',
         'Lat', 'Lng', 'Accuracy_m', 'Distance_m', 'QR', 'DeviceID', 'UserAgent'],
   Daily: ['Date', 'Code', 'Name', 'CheckIn', 'CheckOut', 'Hours'],
@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS = [
   ['MAX_ACCURACY_M', '100', 'Reject if GPS accuracy is worse than this'],
   ['REQUIRE_QR', 'FALSE', 'TRUE = employee must scan the rotating QR on the office screen'],
   ['QR_MAX_ACCURACY_M', '3000', 'When QR is on, accept coarse location up to this'],
+  ['SELF_RELINK_LIMIT', '3', 'Max times an employee can move to a new phone by himself in 30 days (0 = admin only)'],
   ['QR_WINDOW_SEC', '30', 'QR code changes every N seconds'],
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
   ['ADMIN_EMAIL', '', 'Daily Excel report goes here (optional)'],
@@ -89,26 +90,48 @@ function register_(req) {
     const emp = findEmployee_(code);
     if (!emp || !emp.active) return { ok: false, msg: 'Employee ID not found or inactive' };
     if (emp.pin !== pin) { log_(emp, 'REGISTER', 'REJECTED', 'Wrong PIN', {}, req); return { ok: false, msg: 'Incorrect PIN' }; }
-    if (emp.device && emp.device !== dev) {
-      log_(emp, 'REGISTER', 'REJECTED', 'Attempt from another phone', {}, req);
-      return { ok: false, msg: 'Your account is linked to another phone. Contact admin to reset it.' };
-    }
+    // A phone can only ever belong to one employee (blocks punching for a colleague)
     const other = findByDevice_(dev);
     if (other && other.code !== code) {
       log_(emp, 'REGISTER', 'REJECTED', 'Phone already linked to employee ' + other.code, {}, req);
       return { ok: false, msg: 'This phone is linked to another employee.' };
     }
+    const s = getSettings_();
     const sh = SS.getSheetByName('Employees');
+    let note = 'Phone linked';
+
+    if (emp.device && emp.device !== dev) {
+      // Self-service move to a new phone / lost app data:
+      // allowed only from inside the workplace, and a limited number of times.
+      const limit = Number(s.SELF_RELINK_LIMIT || 0);
+      const recent = recentRelinks_(sh.getRange(emp.row, 7).getValue());
+      if (limit <= 0 || recent.length >= limit) {
+        log_(emp, 'RELINK', 'REJECTED', 'Self re-link limit reached', {}, req);
+        return { ok: false, msg: 'Your account is linked to another phone and the monthly limit for moving it is reached. Contact admin.' };
+      }
+      const geo = { lat: Number(req.lat), lng: Number(req.lng), acc: Number(req.accuracy), qr: clean_(req.qr) };
+      if (!isFinite(geo.lat) || !isFinite(geo.lng))
+        return { ok: false, needLocation: true, requireQr: isTrue_(s.REQUIRE_QR),
+                 msg: 'Your account was linked to another phone. Re-linking it to this phone — you must be at work.' };
+      const err = presenceError_(geo, s);
+      if (err) { log_(emp, 'RELINK', 'REJECTED', err, geo, req); return { ok: false, msg: 'To re-link your phone: ' + err }; }
+      recent.push(Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd'));
+      sh.getRange(1, 7).setValue('SelfRelinks');
+      sh.getRange(emp.row, 7).setNumberFormat('@').setValue(recent.join(','));
+      note = 'Self re-link to new phone (' + recent.length + '/' + limit + ' in 30 days)';
+      log_(emp, 'RELINK', 'OK', note, geo, req);
+    } else {
+      log_(emp, 'REGISTER', 'OK', note, {}, req);
+    }
     sh.getRange(emp.row, 4).setValue(dev);
     sh.getRange(emp.row, 6).setValue(new Date());
-    log_(emp, 'REGISTER', 'OK', 'Phone linked', {}, req);
-    return { ok: true, name: emp.name, requireQr: isTrue_(getSettings_().REQUIRE_QR) };
+    return { ok: true, name: emp.name, requireQr: isTrue_(s.REQUIRE_QR), msg: note };
   } finally { lock.releaseLock(); }
 }
 
 function status_(req) {
   const emp = auth_(req);
-  if (!emp) return { ok: false, unbound: true, msg: 'Phone is not linked to this account' };
+  if (!emp) return { ok: false, unbound: true, msg: 'This phone is no longer linked. Enter your ID and PIN again (you must be at work).' };
   const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
   const d = findDaily_(today, emp.code);
   return {
@@ -130,23 +153,10 @@ function punch_(req) {
     if (!emp) {
       const e2 = findEmployee_(clean_(req.code));
       if (e2) log_(e2, type, 'REJECTED', 'Unlinked phone', geo, req);
-      return { ok: false, unbound: true, msg: 'This phone is not linked to your account. Contact admin.' };
+      return { ok: false, unbound: true, msg: 'This phone is no longer linked. Enter your ID and PIN again (you must be at work).' };
     }
-    if (!isFinite(geo.lat) || !isFinite(geo.lng)) return reject_(emp, type, 'No location', geo, req);
-    geo.dist = Math.round(haversine_(geo.lat, geo.lng, Number(s.OFFICE_LAT), Number(s.OFFICE_LNG)));
-    // With QR on, the scan itself proves presence, so iPhone's coarse
-    // "approximate" location (~1400 m) is tolerated up to QR_MAX_ACCURACY_M.
-    const useQr = isTrue_(s.REQUIRE_QR);
-    if (useQr && !validQr_(geo.qr, s))
-      return reject_(emp, type, 'Invalid or expired QR code. Scan the code on the office screen.', geo, req);
-    const maxAcc = useQr ? Number(s.QR_MAX_ACCURACY_M || 3000) : Number(s.MAX_ACCURACY_M);
-    if (!isFinite(geo.acc) || geo.acc > maxAcc)
-      return reject_(emp, type, 'Location accuracy too low (' + Math.round(geo.acc) + ' m). ' +
-        (geo.acc > 1000 ? 'Your phone is sending approximate location. iPhone: Settings > Privacy & Security > Location Services > Safari Websites > turn Precise Location OFF then ON, then restart the phone.'
-                        : 'Turn on GPS and try near a window.'), geo, req);
-    const allowed = Number(s.RADIUS_M) + (useQr ? Math.round(geo.acc) : 0);
-    if (geo.dist > allowed)
-      return reject_(emp, type, 'You are outside the workplace area (' + geo.dist + ' m away)', geo, req);
+    const err = presenceError_(geo, s);
+    if (err) return reject_(emp, type, err, geo, req);
 
     const now = new Date();
     const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
@@ -182,6 +192,30 @@ function kiosk_(req) {
 }
 
 /* ---------------- helpers ---------------- */
+
+// Returns an error message if the location/QR does not prove presence at work, else ''.
+// Fills geo.dist. With QR on, the scan proves presence, so iPhone's coarse
+// "approximate" location (~1400 m) is tolerated up to QR_MAX_ACCURACY_M.
+function presenceError_(geo, s) {
+  if (!isFinite(geo.lat) || !isFinite(geo.lng)) return 'No location';
+  geo.dist = Math.round(haversine_(geo.lat, geo.lng, Number(s.OFFICE_LAT), Number(s.OFFICE_LNG)));
+  const useQr = isTrue_(s.REQUIRE_QR);
+  if (useQr && !validQr_(geo.qr, s)) return 'Invalid or expired QR code. Scan the code on the office screen.';
+  const maxAcc = useQr ? Number(s.QR_MAX_ACCURACY_M || 3000) : Number(s.MAX_ACCURACY_M);
+  if (!isFinite(geo.acc) || geo.acc > maxAcc)
+    return 'Location accuracy too low (' + Math.round(geo.acc) + ' m). ' +
+      (geo.acc > 1000 ? 'Your phone is sending approximate location. iPhone: Settings > Privacy & Security > Location Services > Safari Websites > turn Precise Location OFF then ON, then restart the phone.'
+                      : 'Turn on GPS and try near a window.');
+  const allowed = Number(s.RADIUS_M) + (useQr ? Math.round(geo.acc) : 0);
+  if (geo.dist > allowed) return 'You are outside the workplace area (' + geo.dist + ' m away)';
+  return '';
+}
+
+// Dates (yyyy-MM-dd) of self re-links within the last 30 days
+function recentRelinks_(cell) {
+  const cutoff = Utilities.formatDate(new Date(Date.now() - 30 * 864e5), TZ(), 'yyyy-MM-dd');
+  return String(cell || '').split(',').map(x => x.trim()).filter(x => x && x >= cutoff);
+}
 
 function auth_(req) {
   const emp = findEmployee_(clean_(req.code));

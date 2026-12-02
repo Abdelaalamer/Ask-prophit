@@ -83,19 +83,48 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
 };
 
-// Random per-device secret, created once and never changed
-function deviceId() {
+// Random per-device secret, created once. Kept in 3 places (localStorage,
+// cookie, IndexedDB) so the phone stays linked even if one of them is wiped.
+let DEV = null;
+const ID_RE = /^[a-f0-9]{48}$/;
+function idb(mode, val) {
+  return new Promise(res => {
+    try {
+      const o = indexedDB.open('att', 1);
+      o.onupgradeneeded = () => o.result.createObjectStore('kv');
+      o.onerror = () => res(null);
+      o.onsuccess = () => {
+        try {
+          const tx = o.result.transaction('kv', mode === 'get' ? 'readonly' : 'readwrite');
+          const st = tx.objectStore('kv');
+          const r = mode === 'get' ? st.get('device') : st.put(val, 'device');
+          r.onsuccess = () => res(mode === 'get' ? r.result : true);
+          r.onerror = () => res(null);
+        } catch (e) { res(null); }
+      };
+    } catch (e) { res(null); }
+  });
+}
+function readCookie(k) { const m = document.cookie.match(new RegExp('(?:^|; )' + k + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : null; }
+function writeCookie(k, v) { try { document.cookie = k + '=' + encodeURIComponent(v) + '; max-age=63072000; path=/; SameSite=Lax; Secure'; } catch (e) {} }
+async function initDevice() {
   let d = store.get('att_device');
-  if (!d) {
+  if (!ID_RE.test(d || '')) d = readCookie('att_device');
+  if (!ID_RE.test(d || '')) d = await idb('get');
+  if (!ID_RE.test(d || '')) {
     const a = new Uint8Array(24); crypto.getRandomValues(a);
     d = Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
-    store.set('att_device', d);
   }
-  return d;
+  DEV = d;
+  store.set('att_device', d); writeCookie('att_device', d); idb('put', d);
+  const c = store.get('att_code') || readCookie('att_code');
+  if (c) { store.set('att_code', c); writeCookie('att_code', c); }
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+  return c;
 }
 
 async function call(body) {
-  body.deviceId = deviceId();
+  body.deviceId = DEV;
   body.ua = navigator.userAgent;
   const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
   return r.json();
@@ -108,7 +137,7 @@ function show(view) {
   $('punchView').classList.toggle('hidden', view !== 'punch');
 }
 
-let state = { code: store.get('att_code'), requireQr: false };
+let state = { code: null, requireQr: false };
 
 function tick() {
   const n = new Date();
@@ -121,7 +150,7 @@ async function refresh() {
   if (!state.code) { show('reg'); $('who').textContent = 'Not registered'; return; }
   try {
     const r = await call({ action: 'status', code: state.code });
-    if (!r.ok) { show('reg'); $('code').value = state.code; msg(r.msg, 'bad'); return; }
+    if (!r.ok) { show('reg'); $('code').value = state.code; msg(r.msg, r.unbound ? 'info' : 'bad'); return; }
     state.requireQr = r.requireQr;
     $('who').textContent = r.name + ' — ' + state.code;
     $('inT').textContent = r.checkIn || '—';
@@ -135,10 +164,23 @@ $('regBtn').onclick = async () => {
   if (!code || !pin) return msg('Enter your Employee ID and PIN', 'bad');
   $('regBtn').disabled = true; msg('Linking…');
   try {
-    const r = await call({ action: 'register', code, pin });
-    if (r.ok) { state.code = code; store.set('att_code', code); msg('Phone linked successfully', 'ok'); await refresh(); }
-    else msg(r.msg, 'bad');
-  } catch (e) { msg('Cannot reach the server', 'bad'); }
+    let r = await call({ action: 'register', code, pin });
+    if (!r.ok && r.needLocation) {
+      // Moving the account to this phone: must prove presence at work
+      msg(r.msg);
+      let qr = '';
+      if (r.requireQr) { msg('Scan the QR code…'); qr = await scanQr(); }
+      msg('Getting your location…');
+      const p = await getLocation();
+      msg('Linking…');
+      r = await call({ action: 'register', code, pin, qr,
+        lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy });
+    }
+    if (r.ok) {
+      state.code = code; store.set('att_code', code); writeCookie('att_code', code);
+      msg('Phone linked successfully', 'ok'); await refresh();
+    } else msg(r.msg, 'bad');
+  } catch (e) { msg(e && e.message && !/fetch/i.test(e.message) ? e.message : 'Cannot reach the server', 'bad'); }
   $('regBtn').disabled = false;
 };
 
@@ -214,7 +256,7 @@ $('inBtn').onclick = () => punch('IN');
 $('outBtn').onclick = () => punch('OUT');
 
 if (!API || API.indexOf('http') !== 0) msg('Server URL is not set in config.js', 'bad');
-else refresh();
+else initDevice().then(c => { state.code = c; refresh(); });
 </script>
 </body>
 </html>
