@@ -103,7 +103,7 @@ function register_(req) {
     if (emp.device && emp.device !== dev) {
       // Self-service move to a new phone / lost app data:
       // allowed only from inside the workplace, and a limited number of times.
-      const limit = Number(s.SELF_RELINK_LIMIT || 0);
+      const limit = s.SELF_RELINK_LIMIT === undefined || s.SELF_RELINK_LIMIT === '' ? 3 : Number(s.SELF_RELINK_LIMIT);
       const recent = recentRelinks_(sh.getRange(emp.row, 7).getValue());
       if (limit <= 0 || recent.length >= limit) {
         log_(emp, 'RELINK', 'REJECTED', 'Self re-link limit reached', {}, req);
