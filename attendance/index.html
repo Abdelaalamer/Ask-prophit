@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Attendance</title>
+<meta name="theme-color" content="#0F766E">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Attendance">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<script src="config.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<style>
+  :root { --bg:#F4F7F6; --card:#fff; --ink:#14201E; --muted:#5B6B68; --brand:#0F766E; --out:#B45309; --bad:#B91C1C; --ok:#15803D; --line:#DDE5E3; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0E1513; --card:#17211F; --ink:#E7EFED; --muted:#9AAEAA; --line:#263330; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;
+         padding:env(safe-area-inset-top) 16px 24px; min-height:100vh; }
+  main { max-width:420px; margin:0 auto; padding-top:28px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .muted { color:var(--muted); font-size:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:16px; padding:18px; margin-top:16px; }
+  label { display:block; font-size:14px; margin:12px 0 6px; color:var(--muted); }
+  input { width:100%; font-size:18px; padding:12px; border-radius:10px; border:1px solid var(--line); background:var(--bg); color:var(--ink); }
+  button { width:100%; font-size:20px; font-weight:700; padding:18px; border:0; border-radius:14px; color:#fff; background:var(--brand); margin-top:14px; cursor:pointer; }
+  button.out { background:var(--out); }
+  button:disabled { opacity:.5; }
+  .clock { font-size:44px; font-weight:700; text-align:center; letter-spacing:1px; font-variant-numeric:tabular-nums; }
+  .row { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--line); }
+  .row:last-child { border:0; }
+  #msg { margin-top:14px; padding:12px; border-radius:10px; display:none; font-size:16px; line-height:1.5; }
+  #msg.ok { display:block; background:color-mix(in srgb,var(--ok) 15%,transparent); color:var(--ok); }
+  #msg.bad { display:block; background:color-mix(in srgb,var(--bad) 15%,transparent); color:var(--bad); }
+  #msg.info { display:block; background:color-mix(in srgb,var(--brand) 12%,transparent); color:var(--brand); }
+  #scan { position:fixed; inset:0; background:#000; display:none; flex-direction:column; align-items:center; justify-content:center; z-index:9; }
+  #scan video { width:100%; max-width:480px; }
+  #scan p { color:#fff; }
+  #scan button { width:auto; padding:12px 28px; background:#444; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Attendance</h1>
+  <div class="muted" id="who">—</div>
+
+  <section id="regView" class="card hidden">
+    <div class="muted">First time only: this phone will be linked to your account. You won't be able to check in from another phone.</div>
+    <label for="code">Employee ID</label>
+    <input id="code" inputmode="numeric" autocomplete="off">
+    <label for="pin">PIN</label>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="off">
+    <button id="regBtn">Link this phone</button>
+  </section>
+
+  <section id="punchView" class="card hidden">
+    <div class="clock" id="clock">--:--</div>
+    <div class="muted" style="text-align:center" id="date"></div>
+    <div class="card" style="margin-top:14px">
+      <div class="row"><span>Check-in today</span><b id="inT">—</b></div>
+      <div class="row"><span>Check-out</span><b id="outT">—</b></div>
+    </div>
+    <button id="inBtn">Check In</button>
+    <button id="outBtn" class="out">Check Out</button>
+  </section>
+
+  <div id="msg"></div>
+</main>
+
+<div id="scan">
+  <p>Point the camera at the QR code on the office screen</p>
+  <video id="video" playsinline muted></video>
+  <canvas id="cv" class="hidden"></canvas>
+  <button id="cancelScan">Cancel</button>
+</div>
+
+<script>
+const API = window.ATT_API;
+const $ = id => document.getElementById(id);
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+};
+
+// Random per-device secret, created once. Kept in 3 places (localStorage,
+// cookie, IndexedDB) so the phone stays linked even if one of them is wiped.
+let DEV = null;
+const ID_RE = /^[a-f0-9]{48}$/;
+function idb(mode, val) {
+  return new Promise(res => {
+    try {
+      const o = indexedDB.open('att', 1);
+      o.onupgradeneeded = () => o.result.createObjectStore('kv');
+      o.onerror = () => res(null);
+      o.onsuccess = () => {
+        try {
+          const tx = o.result.transaction('kv', mode === 'get' ? 'readonly' : 'readwrite');
+          const st = tx.objectStore('kv');
+          const r = mode === 'get' ? st.get('device') : st.put(val, 'device');
+          r.onsuccess = () => res(mode === 'get' ? r.result : true);
+          r.onerror = () => res(null);
+        } catch (e) { res(null); }
+      };
+    } catch (e) { res(null); }
+  });
+}
+function readCookie(k) { const m = document.cookie.match(new RegExp('(?:^|; )' + k + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : null; }
+function writeCookie(k, v) { try { document.cookie = k + '=' + encodeURIComponent(v) + '; max-age=63072000; path=/; SameSite=Lax; Secure'; } catch (e) {} }
+async function initDevice() {
+  let d = store.get('att_device');
+  if (!ID_RE.test(d || '')) d = readCookie('att_device');
+  if (!ID_RE.test(d || '')) d = await idb('get');
+  if (!ID_RE.test(d || '')) {
+    const a = new Uint8Array(24); crypto.getRandomValues(a);
+    d = Array.from(a, b => b.toString(16).padStart(2, '0')).join('');
+  }
+  DEV = d;
+  store.set('att_device', d); writeCookie('att_device', d); idb('put', d);
+  const c = store.get('att_code') || readCookie('att_code');
+  if (c) { store.set('att_code', c); writeCookie('att_code', c); }
+  try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+  return c;
+}
+
+async function call(body) {
+  body.deviceId = DEV;
+  body.ua = navigator.userAgent;
+  const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+function msg(text, kind) { const m = $('msg'); m.textContent = text; m.className = kind || 'info'; }
+
+function show(view) {
+  $('regView').classList.toggle('hidden', view !== 'reg');
+  $('punchView').classList.toggle('hidden', view !== 'punch');
+}
+
+let state = { code: null, requireQr: false };
+
+function tick() {
+  const n = new Date();
+  $('clock').textContent = n.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+  $('date').textContent = n.toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' });
+}
+setInterval(tick, 1000); tick();
+
+async function refresh() {
+  if (!state.code) { show('reg'); $('who').textContent = 'Not registered'; return; }
+  try {
+    const r = await call({ action: 'status', code: state.code });
+    if (!r.ok) { show('reg'); $('code').value = state.code; msg(r.msg, r.unbound ? 'info' : 'bad'); return; }
+    state.requireQr = r.requireQr;
+    $('who').textContent = r.name + ' — ' + state.code;
+    $('inT').textContent = r.checkIn || '—';
+    $('outT').textContent = r.checkOut || '—';
+    show('punch');
+  } catch (e) { show('punch'); msg('Cannot reach the server. Check your internet connection.', 'bad'); }
+}
+
+$('regBtn').onclick = async () => {
+  const code = $('code').value.trim(), pin = $('pin').value.trim();
+  if (!code || !pin) return msg('Enter your Employee ID and PIN', 'bad');
+  $('regBtn').disabled = true; msg('Linking…');
+  try {
+    let r = await call({ action: 'register', code, pin });
+    if (!r.ok && r.needLocation) {
+      // Moving the account to this phone: must prove presence at work
+      msg(r.msg);
+      let qr = '';
+      if (r.requireQr) { msg('Scan the QR code…'); qr = await scanQr(); }
+      msg('Getting your location…');
+      const p = await getLocation();
+      msg('Linking…');
+      r = await call({ action: 'register', code, pin, qr,
+        lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy });
+    }
+    if (r.ok) {
+      state.code = code; store.set('att_code', code); writeCookie('att_code', code);
+      msg('Phone linked successfully', 'ok'); await refresh();
+    } else msg(r.msg, 'bad');
+  } catch (e) { msg(e && e.message && !/fetch/i.test(e.message) ? e.message : 'Cannot reach the server', 'bad'); }
+  $('regBtn').disabled = false;
+};
+
+// The first fix on phones is often coarse (cell tower, 1000m+). Keep listening
+// for up to 25s and use the most accurate reading; stop early once it's good.
+function getLocation() {
+  return new Promise((res, rej) => {
+    if (!navigator.geolocation) return rej(new Error('This device does not support location'));
+    let best = null, done = false;
+    const finish = () => {
+      if (done) return; done = true;
+      navigator.geolocation.clearWatch(id); clearTimeout(t);
+      best ? res(best) : rej(new Error('Could not get your location. Turn on GPS and try again'));
+    };
+    const id = navigator.geolocation.watchPosition(p => {
+      if (!best || p.coords.accuracy < best.coords.accuracy) best = p;
+      msg('Getting your location… current accuracy ' + Math.round(best.coords.accuracy) + ' m');
+      if (best.coords.accuracy <= 30) finish();
+    }, err => {
+      if (err.code === 1) { done = true; navigator.geolocation.clearWatch(id); clearTimeout(t);
+        return rej(new Error('Please allow location access in your phone settings')); }
+    }, { enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
+    const t = setTimeout(finish, 25000);
+  });
+}
+
+let stream = null, scanning = false;
+function stopScan() {
+  scanning = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $('scan').style.display = 'none';
+}
+function scanQr() {
+  return new Promise(async (res, rej) => {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    } catch (e) { return rej(new Error('Please allow camera access to scan the QR code')); }
+    const v = $('video'), cv = $('cv'), ctx = cv.getContext('2d', { willReadFrequently: true });
+    v.srcObject = stream; await v.play();
+    $('scan').style.display = 'flex'; scanning = true;
+    $('cancelScan').onclick = () => { stopScan(); rej(new Error('Cancelled')); };
+    const t0 = Date.now();
+    (function loop() {
+      if (!scanning) return;
+      if (Date.now() - t0 > 60000) { stopScan(); return rej(new Error('Scan timed out')); }
+      if (v.readyState === v.HAVE_ENOUGH_DATA) {
+        cv.width = v.videoWidth; cv.height = v.videoHeight;
+        ctx.drawImage(v, 0, 0);
+        const q = jsQR(ctx.getImageData(0, 0, cv.width, cv.height).data, cv.width, cv.height);
+        if (q && /^ATT-/.test(q.data)) { stopScan(); return res(q.data); }
+      }
+      requestAnimationFrame(loop);
+    })();
+  });
+}
+
+async function punch(type) {
+  $('inBtn').disabled = $('outBtn').disabled = true;
+  try {
+    let qr = '';
+    if (state.requireQr) { msg('Scan the QR code…'); qr = await scanQr(); }
+    msg('Getting your location…');
+    const p = await getLocation();
+    msg('Saving…');
+    const r = await call({ action: 'punch', type, code: state.code, qr,
+      lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy });
+    msg(r.msg, r.ok ? 'ok' : 'bad');
+    if (r.ok) { if (navigator.vibrate) navigator.vibrate(120); refresh(); }
+  } catch (e) { msg(e.message || 'Something went wrong', 'bad'); }
+  $('inBtn').disabled = $('outBtn').disabled = false;
+}
+$('inBtn').onclick = () => punch('IN');
+$('outBtn').onclick = () => punch('OUT');
+
+if (!API || API.indexOf('http') !== 0) msg('Server URL is not set in config.js', 'bad');
+else initDevice().then(c => { state.code = c; refresh(); });
+</script>
+</body>
+</html>
