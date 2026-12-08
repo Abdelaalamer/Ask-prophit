@@ -133,6 +133,7 @@ function status_(req) {
   const emp = auth_(req);
   if (!emp) return { ok: false, unbound: true, msg: 'This phone is no longer linked. Enter your ID and PIN again (you must be at work).' };
   const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
+  ensureDayWithLock_(today);
   const d = findDaily_(today, emp.code);
   return {
     ok: true, name: emp.name, requireQr: isTrue_(getSettings_().REQUIRE_QR),
@@ -160,20 +161,24 @@ function punch_(req) {
 
     const now = new Date();
     const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
+    ensureDay_(today);
     const d = findDaily_(today, emp.code);
     const gap = Number(s.MIN_GAP_MIN) * 60000;
     const sh = SS.getSheetByName('Daily');
+    let row;
 
     if (type === 'IN') {
       if (d && d.in) return { ok: true, already: true, msg: 'Already checked in at ' + fmtTime_(d.in), time: fmtTime_(d.in) };
-      if (d) sh.getRange(d.row, 4).setValue(now);
-      else sh.appendRow([today, emp.code, emp.name, now, '', '']);
+      if (d) { row = d.row; sh.getRange(row, 4).setValue(now); }
+      else { sh.appendRow([today, emp.code, emp.name, now, '', '']); row = sh.getLastRow(); }
+      paintDailyRow_(sh, row, today, true, false);
     } else {
       if (!d || !d.in) return reject_(emp, type, 'No check-in recorded today', geo, req);
       if (d.out && now - d.out < gap) return { ok: true, already: true, msg: 'Check-out already recorded at ' + fmtTime_(d.out), time: fmtTime_(d.out) };
       const r = d.row;
       sh.getRange(r, 5).setValue(now);
       sh.getRange(r, 6).setValue(Math.round((now - d.in) / 36e5 * 100) / 100);
+      paintDailyRow_(sh, r, today, true, true);
     }
     sh.getRange('D:E').setNumberFormat('hh:mm');
     log_(emp, type, 'OK', '', geo, req);
@@ -189,6 +194,94 @@ function kiosk_(req) {
   const slot = Math.floor(Date.now() / 1000 / win);
   const left = win - Math.floor(Date.now() / 1000) % win;
   return { ok: true, code: qrFor_(slot, s.QR_SECRET), secondsLeft: left, window: win };
+}
+
+/* ---------------- Daily sheet: all employees, colors ---------------- */
+
+// One colour per weekday: [light = day background, strong = done]
+const DAY_COLORS = [
+  ['#E3F2FD', '#64B5F6'], ['#E8F5E9', '#66BB6A'], ['#FFF3E0', '#FFA726'], ['#F3E5F5', '#BA68C8'],
+  ['#E0F7FA', '#26C6DA'], ['#FFFDE7', '#FFEE58'], ['#FCE4EC', '#F06292'],
+];
+function dayColors_(date) {
+  const n = Math.round(Date.parse(date + 'T00:00:00Z') / 864e5);
+  return DAY_COLORS[((n % 7) + 7) % 7];
+}
+function dateKey_(v) { return v instanceof Date ? Utilities.formatDate(v, TZ(), 'yyyy-MM-dd') : String(v).trim(); }
+
+// Row backgrounds: day colour for the row; strong colour on each check done;
+// whole row strong when both check-in and check-out are done.
+function rowColors_(date, hasIn, hasOut) {
+  const c = dayColors_(date);
+  if (hasIn && hasOut) return [c[1], c[1], c[1], c[1], c[1], c[1]];
+  return [c[0], c[0], c[0], hasIn ? c[1] : c[0], hasOut ? c[1] : c[0], c[0]];
+}
+function paintDailyRow_(sh, row, date, hasIn, hasOut) {
+  sh.getRange(row, 1, 1, 6).setBackgrounds([rowColors_(date, hasIn, hasOut)])
+    .setFontWeight(hasIn && hasOut ? 'bold' : 'normal');
+}
+
+function activeEmployees_() {
+  return SS.getSheetByName('Employees').getDataRange().getValues().slice(1)
+    .filter(e => String(e[0]).trim() && isTrue_(e[4]))
+    .map(e => ({ code: String(e[0]).trim(), name: String(e[1]) }));
+}
+
+// Adds a row for every active employee who has none yet on this date.
+function ensureDay_(date) {
+  const cache = CacheService.getScriptCache();
+  if (cache.get('day:' + date)) return;
+  const sh = SS.getSheetByName('Daily');
+  const n = sh.getLastRow();
+  const have = new Set();
+  if (n >= 2) {
+    const start = Math.max(2, n - 3000);
+    sh.getRange(start, 1, n - start + 1, 2).getValues()
+      .forEach(r => { if (dateKey_(r[0]) === date) have.add(String(r[1]).trim()); });
+  }
+  const add = activeEmployees_().filter(e => !have.has(e.code)).map(e => [date, e.code, e.name, '', '', '']);
+  if (add.length) {
+    const first = sh.getLastRow() + 1;
+    sh.getRange(first, 1, add.length, 6).setValues(add);
+    sh.getRange(first, 1, add.length, 6).setBackgrounds(add.map(() => rowColors_(date, false, false)));
+  }
+  cache.put('day:' + date, '1', 3600);
+}
+function ensureDayWithLock_(date) {
+  if (CacheService.getScriptCache().get('day:' + date)) return;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return;
+  try { ensureDay_(date); } finally { lock.releaseLock(); }
+}
+
+// Menu: add missing employees to every day, sort by date, recolour everything.
+function refreshDailySheet() {
+  const lock = LockService.getScriptLock(); lock.waitLock(30000);
+  try {
+    const sh = SS.getSheetByName('Daily');
+    const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
+    const n = sh.getLastRow();
+    const rows = n >= 2 ? sh.getRange(2, 1, n - 1, 6).getValues() : [];
+    const emps = activeEmployees_();
+    const byDate = {};
+    rows.forEach(r => { const k = dateKey_(r[0]); if (k) (byDate[k] = byDate[k] || new Set()).add(String(r[1]).trim()); });
+    byDate[today] = byDate[today] || new Set();
+    Object.keys(byDate).forEach(k => emps.forEach(e => {
+      if (!byDate[k].has(e.code)) { rows.push([k, e.code, e.name, '', '', '']); byDate[k].add(e.code); }
+    }));
+    rows.forEach(r => { r[0] = dateKey_(r[0]); });
+    rows.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : String(a[1]).localeCompare(String(b[1]), undefined, { numeric: true }));
+    if (n >= 2) sh.getRange(2, 1, n - 1, 6).clearContent().setBackground(null).setFontWeight('normal');
+    if (rows.length) {
+      const rg = sh.getRange(2, 1, rows.length, 6);
+      rg.setValues(rows);
+      rg.setBackgrounds(rows.map(r => rowColors_(r[0], !!r[3], !!r[4])));
+      rg.setFontWeights(rows.map(r => Array(6).fill(r[3] && r[4] ? 'bold' : 'normal')));
+    }
+    sh.getRange('A:A').setNumberFormat('yyyy-mm-dd');
+    sh.getRange('D:E').setNumberFormat('hh:mm');
+    CacheService.getScriptCache().put('day:' + today, '1', 3600);
+  } finally { lock.releaseLock(); }
 }
 
 /* ---------------- helpers ---------------- */
@@ -274,7 +367,7 @@ function findDaily_(date, code) {
   const sh = SS.getSheetByName('Daily');
   const n = sh.getLastRow();
   if (n < 2) return null;
-  const start = Math.max(2, n - 500); // only scan recent rows
+  const start = Math.max(2, n - 3000); // only scan recent rows
   const v = sh.getRange(start, 1, n - start + 1, 5).getValues();
   for (let i = v.length - 1; i >= 0; i--) {
     const d = v[i][0] instanceof Date ? Utilities.formatDate(v[i][0], TZ(), 'yyyy-MM-dd') : String(v[i][0]);
@@ -314,6 +407,7 @@ function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).se
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Attendance')
+    .addItem('Refresh Daily sheet (all employees + colors)', 'refreshDailySheet')
     .addItem('Reset phone for selected employee', 'unbindSelected')
     .addItem('Email today\'s report now', 'emailDailyReport')
     .addItem('Enable daily email report (11 PM)', 'installDailyEmail')
@@ -350,6 +444,7 @@ function emailDailyReport() {
   SS.getSheetByName('Employees').getDataRange().getValues().slice(1)
     .filter(e => isTrue_(e[4]) && !present.has(String(e[0]).trim()))
     .forEach(e => rows.push([today, e[0], e[1], 'Absent', '', '']));
+  rows.forEach((r, i) => { if (i > 0 && !r[3]) r[3] = 'Absent'; });
 
   const tmp = SpreadsheetApp.create('Attendance ' + today);
   const sh = tmp.getSheets()[0];
