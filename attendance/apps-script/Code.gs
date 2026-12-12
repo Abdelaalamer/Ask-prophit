@@ -22,6 +22,7 @@ const DEFAULT_SETTINGS = [
   ['REQUIRE_QR', 'FALSE', 'TRUE = employee must scan the rotating QR on the office screen'],
   ['QR_MAX_ACCURACY_M', '3000', 'When QR is on, accept coarse location up to this'],
   ['SELF_RELINK_LIMIT', '3', 'Max times an employee can move to a new phone by himself in 30 days (0 = admin only)'],
+  ['WEEKLY_OFF', '5', 'Weekly day off: 0=Sun 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri 6=Sat'],
   ['QR_WINDOW_SEC', '30', 'QR code changes every N seconds'],
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
   ['ADMIN_EMAIL', '', 'Daily Excel report goes here (optional)'],
@@ -196,18 +197,31 @@ function kiosk_(req) {
   return { ok: true, code: qrFor_(slot, s.QR_SECRET), secondsLeft: left, window: win };
 }
 
-/* ---------------- Daily sheet: all employees, colors ---------------- */
+/* ---------------- Daily sheet: all employees, colors, weekly-off line ---------------- */
 
 // One colour per weekday: [light = day background, strong = done]
 const DAY_COLORS = [
   ['#E3F2FD', '#64B5F6'], ['#E8F5E9', '#66BB6A'], ['#FFF3E0', '#FFA726'], ['#F3E5F5', '#BA68C8'],
   ['#E0F7FA', '#26C6DA'], ['#FFFDE7', '#FFEE58'], ['#FCE4EC', '#F06292'],
 ];
+const OFF_LINE_COLOR = '#C62828';   // weekly-off separator line in Daily
+const OFF_MARK = 'OFF-DAY';         // hidden marker in column C of the separator row
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
 function dayColors_(date) {
   const n = Math.round(Date.parse(date + 'T00:00:00Z') / 864e5);
   return DAY_COLORS[((n % 7) + 7) % 7];
 }
 function dateKey_(v) { return v instanceof Date ? Utilities.formatDate(v, TZ(), 'yyyy-MM-dd') : String(v).trim(); }
+function weekday_(date) { return new Date(date + 'T00:00:00Z').getUTCDay(); }
+function addDays_(date, n) { return Utilities.formatDate(new Date(Date.parse(date + 'T12:00:00Z') + n * 864e5), 'UTC', 'yyyy-MM-dd'); }
+// Weekly day off (0=Sun … 5=Fri, 6=Sat). Setting WEEKLY_OFF, default Friday.
+function isOffDay_(date) {
+  const v = getSettings_().WEEKLY_OFF;
+  const off = v === undefined || v === '' ? 5 : Number(v);
+  return weekday_(date) === off;
+}
+function isOffRow_(r) { return String(r[2]).trim() === OFF_MARK && !String(r[1]).trim(); }
 
 // Row backgrounds: day colour for the row; strong colour on each check done;
 // whole row strong when both check-in and check-out are done.
@@ -220,6 +234,11 @@ function paintDailyRow_(sh, row, date, hasIn, hasOut) {
   sh.getRange(row, 1, 1, 6).setBackgrounds([rowColors_(date, hasIn, hasOut)])
     .setFontWeight(hasIn && hasOut ? 'bold' : 'normal');
 }
+// The weekly-off day is a thin coloured line, no employee rows
+function styleOffRow_(sh, row) {
+  sh.getRange(row, 1, 1, 6).setBackground(OFF_LINE_COLOR).setFontColor(OFF_LINE_COLOR).setFontSize(2);
+  sh.setRowHeight(row, 5);
+}
 
 function activeEmployees_() {
   return SS.getSheetByName('Employees').getDataRange().getValues().slice(1)
@@ -227,23 +246,38 @@ function activeEmployees_() {
     .map(e => ({ code: String(e[0]).trim(), name: String(e[1]) }));
 }
 
-// Adds a row for every active employee who has none yet on this date.
+// Adds today's rows (every active employee) or, on the weekly-off day, the separator line.
+// Also adds separator lines for off-days skipped since the last date in the sheet.
 function ensureDay_(date) {
   const cache = CacheService.getScriptCache();
   if (cache.get('day:' + date)) return;
   const sh = SS.getSheetByName('Daily');
   const n = sh.getLastRow();
   const have = new Set();
+  let lastDate = '';
   if (n >= 2) {
     const start = Math.max(2, n - 3000);
-    sh.getRange(start, 1, n - start + 1, 2).getValues()
-      .forEach(r => { if (dateKey_(r[0]) === date) have.add(String(r[1]).trim()); });
+    sh.getRange(start, 1, n - start + 1, 3).getValues().forEach(r => {
+      const k = dateKey_(r[0]);
+      if (k > lastDate) lastDate = k;
+      if (k === date) have.add(isOffRow_(r) ? OFF_MARK : String(r[1]).trim());
+    });
   }
-  const add = activeEmployees_().filter(e => !have.has(e.code)).map(e => [date, e.code, e.name, '', '', '']);
-  if (add.length) {
-    const first = sh.getLastRow() + 1;
-    sh.getRange(first, 1, add.length, 6).setValues(add);
-    sh.getRange(first, 1, add.length, 6).setBackgrounds(add.map(() => rowColors_(date, false, false)));
+  // separator lines for off-days between the last recorded date and today
+  if (lastDate && lastDate < date) {
+    for (let d = addDays_(lastDate, 1), i = 0; d < date && i < 31; d = addDays_(d, 1), i++) {
+      if (isOffDay_(d)) { sh.appendRow([d, '', OFF_MARK, '', '', '']); styleOffRow_(sh, sh.getLastRow()); }
+    }
+  }
+  if (isOffDay_(date)) {
+    if (!have.has(OFF_MARK)) { sh.appendRow([date, '', OFF_MARK, '', '', '']); styleOffRow_(sh, sh.getLastRow()); }
+  } else {
+    const add = activeEmployees_().filter(e => !have.has(e.code)).map(e => [date, e.code, e.name, '', '', '']);
+    if (add.length) {
+      const first = sh.getLastRow() + 1;
+      sh.getRange(first, 1, add.length, 6).setValues(add)
+        .setBackgrounds(add.map(() => rowColors_(date, false, false)));
+    }
   }
   cache.put('day:' + date, '1', 3600);
 }
@@ -254,34 +288,146 @@ function ensureDayWithLock_(date) {
   try { ensureDay_(date); } finally { lock.releaseLock(); }
 }
 
-// Menu: add missing employees to every day, sort by date, recolour everything.
+// Menu: rebuild Daily (every employee every working day, off-day lines, sorted, coloured)
+// and the current month's Monthly sheet.
 function refreshDailySheet() {
   const lock = LockService.getScriptLock(); lock.waitLock(30000);
   try {
     const sh = SS.getSheetByName('Daily');
     const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
     const n = sh.getLastRow();
-    const rows = n >= 2 ? sh.getRange(2, 1, n - 1, 6).getValues() : [];
     const emps = activeEmployees_();
+    // keep real employee rows; drop old separators and empty rows on off-days
+    let rows = (n >= 2 ? sh.getRange(2, 1, n - 1, 6).getValues() : [])
+      .map(r => { r[0] = dateKey_(r[0]); return r; })
+      .filter(r => r[0] && !isOffRow_(r) && !(isOffDay_(r[0]) && !r[3] && !r[4]));
     const byDate = {};
-    rows.forEach(r => { const k = dateKey_(r[0]); if (k) (byDate[k] = byDate[k] || new Set()).add(String(r[1]).trim()); });
-    byDate[today] = byDate[today] || new Set();
-    Object.keys(byDate).forEach(k => emps.forEach(e => {
-      if (!byDate[k].has(e.code)) { rows.push([k, e.code, e.name, '', '', '']); byDate[k].add(e.code); }
-    }));
-    rows.forEach(r => { r[0] = dateKey_(r[0]); });
-    rows.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : String(a[1]).localeCompare(String(b[1]), undefined, { numeric: true }));
-    if (n >= 2) sh.getRange(2, 1, n - 1, 6).clearContent().setBackground(null).setFontWeight('normal');
+    rows.forEach(r => (byDate[r[0]] = byDate[r[0]] || new Set()).add(String(r[1]).trim()));
+    const dates = Object.keys(byDate).concat([today]).sort();
+    for (let d = dates[0], i = 0; d <= today && i < 400; d = addDays_(d, 1), i++) {
+      if (isOffDay_(d)) { rows.push([d, '', OFF_MARK, '', '', '']); continue; }
+      if (!byDate[d] && d !== today) continue;          // day nobody used the app: leave out
+      const set = byDate[d] || new Set();
+      emps.forEach(e => { if (!set.has(e.code)) rows.push([d, e.code, e.name, '', '', '']); });
+    }
+    rows.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 :
+      String(a[1]).localeCompare(String(b[1]), undefined, { numeric: true }));
+    if (n >= 2) {
+      const old = sh.getRange(2, 1, n - 1, 6);
+      old.clearContent().setBackground(null).setFontWeight('normal').setFontColor(null).setFontSize(10);
+      sh.setRowHeights(2, n - 1, 21);
+    }
     if (rows.length) {
       const rg = sh.getRange(2, 1, rows.length, 6);
       rg.setValues(rows);
-      rg.setBackgrounds(rows.map(r => rowColors_(r[0], !!r[3], !!r[4])));
+      rg.setBackgrounds(rows.map(r => isOffRow_(r) ? Array(6).fill(OFF_LINE_COLOR) : rowColors_(r[0], !!r[3], !!r[4])));
       rg.setFontWeights(rows.map(r => Array(6).fill(r[3] && r[4] ? 'bold' : 'normal')));
+      rows.forEach((r, i) => { if (isOffRow_(r)) styleOffRow_(sh, i + 2); });
     }
     sh.getRange('A:A').setNumberFormat('yyyy-mm-dd');
     sh.getRange('D:E').setNumberFormat('hh:mm');
     CacheService.getScriptCache().put('day:' + today, '1', 3600);
   } finally { lock.releaseLock(); }
+  buildMonthlySheet();
+}
+
+/* ---------------- Monthly sheet (one per month, for submitting to the company) ---------------- */
+
+// Employees one under another (2 rows each: In / Out), days 1..31 across.
+// Blocks alternate white / grey; a problem cell (absent, missed punch) gets the opposite colour.
+function buildMonthlySheet(ym) {
+  ym = ym || Utilities.formatDate(new Date(), TZ(), 'yyyy-MM');
+  if (!/^\d{4}-\d{2}$/.test(ym)) throw new Error('Month must look like 2026-12');
+  const s = getSettings_();
+  const ABSENT = s.ABSENT_TEXT || 'غياب';
+  const MISSED = s.MISSED_TEXT || 'لم يبصم';
+  const WHITE = '#FFFFFF', GREY = '#D9D9D9', OFF_BG = '#FFCDD2', PROBLEM_FONT = '#B71C1C';
+  const Y = Number(ym.slice(0, 4)), M = Number(ym.slice(5, 7));
+  const nDays = new Date(Date.UTC(Y, M, 0)).getUTCDate();
+  const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
+  const dates = []; for (let d = 1; d <= nDays; d++) dates.push(ym + '-' + ('0' + d).slice(-2));
+
+  // records for this month from Daily
+  const rec = {}, usedDays = new Set();   // usedDays: days the system ran (someone checked in)
+  const dv = SS.getSheetByName('Daily').getDataRange().getValues().slice(1);
+  dv.forEach(r => {
+    const k = dateKey_(r[0]), code = String(r[1]).trim();
+    if (!code || k.slice(0, 7) !== ym) return;
+    if (r[3]) usedDays.add(k);
+    (rec[code] = rec[code] || {})[k] = { in: r[3], out: r[4], hours: Number(r[5]) || 0 };
+  });
+  // employees in Employees-sheet order: active ones + anyone with records this month
+  const emps = SS.getSheetByName('Employees').getDataRange().getValues().slice(1)
+    .filter(e => String(e[0]).trim() && (isTrue_(e[4]) || rec[String(e[0]).trim()]))
+    .map(e => ({ code: String(e[0]).trim(), name: String(e[1]) }));
+
+  const W = 3 + nDays + 4;
+  const head1 = ['Attendance — ' + Utilities.formatDate(new Date(Date.UTC(Y, M - 1, 15)), 'UTC', 'MMMM yyyy')].concat(Array(W - 1).fill(''));
+  const head2 = ['Code', 'Name', ''].concat(dates.map((d, i) => i + 1), ['Present', 'Absent', 'Missed punch', 'Hours']);
+  const head3 = ['', '', ''].concat(dates.map(d => WEEKDAYS[weekday_(d)]), ['', '', '', '']);
+  const vals = [head1, head2, head3];
+  const bgs = [Array(W).fill('#263238'), Array(W).fill('#37474F'), Array(W).fill('#37474F')];
+  const fonts = [Array(W).fill('#FFFFFF'), Array(W).fill('#FFFFFF'), Array(W).fill('#FFFFFF')];
+  dates.forEach((d, i) => { if (isOffDay_(d)) { bgs[1][3 + i] = bgs[2][3 + i] = OFF_LINE_COLOR; } });
+
+  emps.forEach((e, idx) => {
+    const base = idx % 2 ? GREY : WHITE, flip = idx % 2 ? WHITE : GREY;
+    const rIn = [e.code, e.name, 'In'], rOut = ['', '', 'Out'];
+    const bIn = [base, base, base], bOut = [base, base, base];
+    const fIn = ['#000000', '#000000', '#000000'], fOut = ['#000000', '#000000', '#000000'];
+    let present = 0, absent = 0, missed = 0, hours = 0;
+    dates.forEach(d => {
+      const r = (rec[e.code] || {})[d];
+      const tin = r && r.in ? fmtTime_(r.in) : '', tout = r && r.out ? fmtTime_(r.out) : '';
+      let vi = tin, vo = tout, bi = base, bo = base, fi = '#000000', fo = '#000000';
+      if (isOffDay_(d) && !tin) { bi = bo = OFF_BG; }
+      else if (d > today || (!tin && !usedDays.has(d))) { /* future, or holiday / before launch: blank */ }
+      else if (!tin) {
+        if (d < today) { vi = vo = ABSENT; bi = bo = flip; fi = fo = PROBLEM_FONT; absent++; }
+      } else {
+        present++; hours += r.hours;
+        if (!tout && d < today) { vo = MISSED; bo = flip; fo = PROBLEM_FONT; missed++; }
+      }
+      rIn.push(vi); rOut.push(vo); bIn.push(bi); bOut.push(bo); fIn.push(fi); fOut.push(fo);
+    });
+    rIn.push(present, absent, missed, Math.round(hours * 100) / 100); rOut.push('', '', '', '');
+    for (let k = 0; k < 4; k++) { bIn.push(base); bOut.push(base); fIn.push('#000000'); fOut.push('#000000'); }
+    vals.push(rIn, rOut); bgs.push(bIn, bOut); fonts.push(fIn, fOut);
+  });
+
+  const name = 'Monthly ' + ym;
+  let sh = SS.getSheetByName(name);
+  if (!sh) {
+    const after = SS.getSheetByName('Daily');
+    sh = SS.insertSheet(name, after ? after.getIndex() : SS.getSheets().length);
+  }
+  sh.getDataRange().breakApart();
+  sh.clear();
+  if (sh.getMaxColumns() < W) sh.insertColumnsAfter(sh.getMaxColumns(), W - sh.getMaxColumns());
+  const rg = sh.getRange(1, 1, vals.length, W);
+  rg.setNumberFormat('@').setValues(vals).setBackgrounds(bgs).setFontColors(fonts)
+    .setHorizontalAlignment('center').setVerticalAlignment('middle').setFontSize(9);
+  sh.getRange(1, 1, 1, W).merge().setFontSize(13).setFontWeight('bold');
+  sh.getRange(2, 1, 2, W).setFontWeight('bold');
+  sh.getRange(2, 1, 2, 1).merge(); sh.getRange(2, 2, 2, 1).merge();
+  for (let k = 0; k < 4; k++) sh.getRange(2, 3 + nDays + 1 + k, 2, 1).merge();
+  for (let i = 0; i < emps.length; i++) {
+    const r = 4 + i * 2;
+    sh.getRange(r, 1, 2, 1).merge(); sh.getRange(r, 2, 2, 1).merge().setHorizontalAlignment('left');
+    for (let k = 0; k < 4; k++) sh.getRange(r, 3 + nDays + 1 + k, 2, 1).merge();
+    sh.getRange(r, 1, 2, W).setBorder(true, true, true, true, null, null, '#9E9E9E', SpreadsheetApp.BorderStyle.SOLID);
+  }
+  sh.setFrozenRows(3); sh.setFrozenColumns(3);
+  sh.setColumnWidth(1, 55); sh.setColumnWidth(2, 150); sh.setColumnWidth(3, 35);
+  sh.setColumnWidths(4, nDays, 44); sh.setColumnWidths(4 + nDays, 4, 70);
+  SpreadsheetApp.flush();
+  return sh;
+}
+function buildMonthlyPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const r = ui.prompt('Monthly sheet', 'Which month? (example: 2026-12)', ui.ButtonSet.OK_CANCEL);
+  if (r.getSelectedButton() !== ui.Button.OK) return;
+  buildMonthlySheet(r.getResponseText().trim());
 }
 
 /* ---------------- helpers ---------------- */
@@ -377,14 +523,17 @@ function findDaily_(date, code) {
   return null;
 }
 
+let SETTINGS_ = null;   // read once per request
 function getSettings_() {
+  if (SETTINGS_) return SETTINGS_;
   const v = SS.getSheetByName('Settings').getDataRange().getValues();
   const o = {};
   for (let i = 1; i < v.length; i++) o[String(v[i][0]).trim()] = String(v[i][1]).trim();
-  return o;
+  return (SETTINGS_ = o);
 }
 
 function setSetting_(key, val) {
+  SETTINGS_ = null;
   const sh = SS.getSheetByName('Settings');
   const v = sh.getDataRange().getValues();
   for (let i = 1; i < v.length; i++) if (String(v[i][0]).trim() === key) { sh.getRange(i + 1, 2).setValue(val); return; }
@@ -407,10 +556,11 @@ function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).se
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Attendance')
-    .addItem('Refresh Daily sheet (all employees + colors)', 'refreshDailySheet')
+    .addItem('Refresh Daily + this month sheet', 'refreshDailySheet')
+    .addItem('Build monthly sheet (choose month)…', 'buildMonthlyPrompt')
     .addItem('Reset phone for selected employee', 'unbindSelected')
     .addItem('Email today\'s report now', 'emailDailyReport')
-    .addItem('Enable daily email report (11 PM)', 'installDailyEmail')
+    .addItem('Enable nightly update + email (11 PM)', 'installDailyEmail')
     .addItem('Show QR screen link', 'showKioskKey')
     .addToUi();
 }
@@ -433,6 +583,7 @@ function showKioskKey() {
 
 // Emails today's Daily rows as an .xlsx file
 function emailDailyReport() {
+  try { buildMonthlySheet(); } catch (e) { console.error(e); }   // nightly refresh of this month's sheet
   const to = getSettings_().ADMIN_EMAIL;
   if (!to) return;
   const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
