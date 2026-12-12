@@ -279,6 +279,8 @@ function ensureDay_(date) {
         .setBackgrounds(add.map(() => rowColors_(date, false, false)));
     }
   }
+  const ym = date.slice(0, 7);
+  if (!SS.getSheetByName(monthSheetName_(ym))) { try { buildMonthlySheet(ym); } catch (e) { console.error(e); } }
   cache.put('day:' + date, '1', 3600);
 }
 function ensureDayWithLock_(date) {
@@ -329,6 +331,7 @@ function refreshDailySheet() {
     CacheService.getScriptCache().put('day:' + today, '1', 3600);
   } finally { lock.releaseLock(); }
   buildMonthlySheet();
+  if (!automationInstalled_()) installAutomation();
 }
 
 /* ---------------- Monthly sheet (one per month, for submitting to the company) ---------------- */
@@ -395,8 +398,9 @@ function buildMonthlySheet(ym) {
     vals.push(rIn, rOut); bgs.push(bIn, bOut); fonts.push(fIn, fOut);
   });
 
-  const name = 'Monthly ' + ym;
+  const name = monthSheetName_(ym);
   let sh = SS.getSheetByName(name);
+  if (!sh && SS.getSheetByName('Monthly ' + ym)) sh = SS.getSheetByName('Monthly ' + ym).setName(name);
   if (!sh) {
     const after = SS.getSheetByName('Daily');
     sh = SS.insertSheet(name, after ? after.getIndex() : SS.getSheets().length);
@@ -423,6 +427,35 @@ function buildMonthlySheet(ym) {
   SpreadsheetApp.flush();
   return sh;
 }
+function monthSheetName_(ym) {
+  return Utilities.formatDate(new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)) - 1, 15)), 'UTC', 'MMMM yyyy');
+}
+function prevMonth_(ym) {
+  const Y = Number(ym.slice(0, 4)), M = Number(ym.slice(5, 7));
+  return M === 1 ? (Y - 1) + '-12' : Y + '-' + ('0' + (M - 1)).slice(-2);
+}
+
+// Runs every hour: keeps this month's sheet up to date (created automatically on the 1st).
+// In the first 2 days of a month it also finalises last month's sheet.
+function hourlyJob() {
+  const now = new Date();
+  const ym = Utilities.formatDate(now, TZ(), 'yyyy-MM');
+  if (Number(Utilities.formatDate(now, TZ(), 'd')) <= 2) buildMonthlySheet(prevMonth_(ym));
+  buildMonthlySheet(ym);
+}
+
+// Installs the hourly month-sheet update and the 11 PM job (month sheet + optional email).
+function installAutomation() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => ['hourlyJob', 'emailDailyReport'].indexOf(t.getHandlerFunction()) >= 0)
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('hourlyJob').timeBased().everyHours(1).create();
+  ScriptApp.newTrigger('emailDailyReport').timeBased().everyDays(1).atHour(23).create();
+}
+function automationInstalled_() {
+  return ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'hourlyJob');
+}
+
 function buildMonthlyPrompt() {
   const ui = SpreadsheetApp.getUi();
   const r = ui.prompt('Monthly sheet', 'Which month? (example: 2026-12)', ui.ButtonSet.OK_CANCEL);
@@ -556,11 +589,11 @@ function json_(o) { return ContentService.createTextOutput(JSON.stringify(o)).se
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Attendance')
-    .addItem('Refresh Daily + this month sheet', 'refreshDailySheet')
+    .addItem('Refresh Daily + month sheet now', 'refreshDailySheet')
     .addItem('Build monthly sheet (choose month)…', 'buildMonthlyPrompt')
     .addItem('Reset phone for selected employee', 'unbindSelected')
     .addItem('Email today\'s report now', 'emailDailyReport')
-    .addItem('Enable nightly update + email (11 PM)', 'installDailyEmail')
+    .addItem('Turn on automatic updates (hourly + 11 PM email)', 'installAutomation')
     .addItem('Show QR screen link', 'showKioskKey')
     .addToUi();
 }
@@ -608,7 +641,4 @@ function emailDailyReport() {
   DriveApp.getFileById(tmp.getId()).setTrashed(true);
 }
 
-function installDailyEmail() {
-  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'emailDailyReport').forEach(t => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('emailDailyReport').timeBased().everyDays(1).atHour(23).create();
-}
+function installDailyEmail() { installAutomation(); }   // kept for older menu links
