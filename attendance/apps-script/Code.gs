@@ -342,8 +342,8 @@ function buildMonthlySheet(ym) {
   ym = ym || Utilities.formatDate(new Date(), TZ(), 'yyyy-MM');
   if (!/^\d{4}-\d{2}$/.test(ym)) throw new Error('Month must look like 2026-12');
   const s = getSettings_();
-  const ABSENT = s.ABSENT_TEXT || 'غياب';
-  const MISSED = s.MISSED_TEXT || 'لم يبصم';
+  const ABSENT = s.ABSENT_TEXT || 'Absent';
+  const MISSED = s.MISSED_TEXT || 'No check out';
   const WHITE = '#FFFFFF', GREY = '#D9D9D9', OFF_BG = '#FFCDD2', PROBLEM_FONT = '#B71C1C';
   const Y = Number(ym.slice(0, 4)), M = Number(ym.slice(5, 7));
   const nDays = new Date(Date.UTC(Y, M, 0)).getUTCDate();
@@ -366,7 +366,7 @@ function buildMonthlySheet(ym) {
 
   const W = 3 + nDays + 4;
   const head1 = ['Attendance — ' + Utilities.formatDate(new Date(Date.UTC(Y, M - 1, 15)), 'UTC', 'MMMM yyyy')].concat(Array(W - 1).fill(''));
-  const head2 = ['Code', 'Name', ''].concat(dates.map((d, i) => i + 1), ['Present', 'Absent', 'Missed punch', 'Hours']);
+  const head2 = ['Code', 'Name', ''].concat(dates.map((d, i) => i + 1), ['Present', 'Absent', 'No check out', 'Hours']);
   const head3 = ['', '', ''].concat(dates.map(d => WEEKDAYS[weekday_(d)]), ['', '', '', '']);
   const vals = [head1, head2, head3];
   const bgs = [Array(W).fill('#263238'), Array(W).fill('#37474F'), Array(W).fill('#37474F')];
