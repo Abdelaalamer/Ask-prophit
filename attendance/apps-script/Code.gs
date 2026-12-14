@@ -8,7 +8,7 @@ const SS = SpreadsheetApp.getActive();
 const TZ = () => SS.getSpreadsheetTimeZone();
 
 const HEADERS = {
-  Employees: ['Code', 'Name', 'PIN', 'DeviceID', 'Active', 'BoundAt', 'SelfRelinks'],
+  Employees: ['Code', 'Name', 'PIN', 'DeviceID', 'Active', 'BoundAt', 'SelfRelinks', 'Email'],
   Log: ['Timestamp', 'Date', 'Time', 'Code', 'Name', 'Type', 'Result', 'Reason',
         'Lat', 'Lng', 'Accuracy_m', 'Distance_m', 'QR', 'DeviceID', 'UserAgent'],
   Daily: ['Date', 'Code', 'Name', 'CheckIn', 'CheckOut', 'Hours'],
@@ -26,6 +26,9 @@ const DEFAULT_SETTINGS = [
   ['QR_WINDOW_SEC', '30', 'QR code changes every N seconds'],
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
   ['ADMIN_EMAIL', '', 'Daily Excel report goes here (optional)'],
+  ['REMIND_IN_HOUR', '8', 'Email employees who have not checked in by this hour (24h). Empty = off'],
+  ['REMIND_OUT_HOUR', '17', 'Email employees who checked in but not out by this hour (24h). Empty = off'],
+  ['APP_URL', '', 'Link to the app, included in reminder emails (optional)'],
   ['QR_SECRET', '', 'Auto-generated. Do not share'],
   ['KIOSK_KEY', '', 'Auto-generated. Put in the kiosk link'],
 ];
@@ -243,7 +246,7 @@ function styleOffRow_(sh, row) {
 function activeEmployees_() {
   return SS.getSheetByName('Employees').getDataRange().getValues().slice(1)
     .filter(e => String(e[0]).trim() && isTrue_(e[4]))
-    .map(e => ({ code: String(e[0]).trim(), name: String(e[1]) }));
+    .map(e => ({ code: String(e[0]).trim(), name: String(e[1]), email: String(e[7] || '').trim() }));
 }
 
 // Adds today's rows (every active employee) or, on the weekly-off day, the separator line.
@@ -447,13 +450,80 @@ function hourlyJob() {
 // Installs the hourly month-sheet update and the 11 PM job (month sheet + optional email).
 function installAutomation() {
   ScriptApp.getProjectTriggers()
-    .filter(t => ['hourlyJob', 'emailDailyReport'].indexOf(t.getHandlerFunction()) >= 0)
+    .filter(t => ['hourlyJob', 'emailDailyReport', 'reminderJob'].indexOf(t.getHandlerFunction()) >= 0)
     .forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('hourlyJob').timeBased().everyHours(1).create();
+  ScriptApp.newTrigger('reminderJob').timeBased().everyMinutes(15).create();
   ScriptApp.newTrigger('emailDailyReport').timeBased().everyDays(1).atHour(23).create();
+  const emp = SS.getSheetByName('Employees');
+  if (!String(emp.getRange(1, 8).getValue()).trim()) emp.getRange(1, 8).setValue('Email').setFontWeight('bold').setBackground('#E6F4F1');
 }
 function automationInstalled_() {
-  return ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'hourlyJob');
+  const h = ScriptApp.getProjectTriggers().map(t => t.getHandlerFunction());
+  return h.indexOf('hourlyJob') >= 0 && h.indexOf('reminderJob') >= 0;
+}
+
+/* ---------------- Email reminders ---------------- */
+
+// Runs every 15 minutes. At REMIND_IN_HOUR (default 8:00) emails everyone with no check-in today;
+// at REMIND_OUT_HOUR (default 17:00) emails everyone who checked in but not out. Once per day each,
+// never on the weekly day off. Employee emails go in column H (Email) of the Employees sheet.
+function reminderJob() {
+  const s = getSettings_();
+  const now = new Date();
+  const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
+  if (isOffDay_(today)) return;
+  const mins = Number(Utilities.formatDate(now, TZ(), 'H')) * 60 + Number(Utilities.formatDate(now, TZ(), 'm'));
+  const props = PropertiesService.getScriptProperties();
+  [['IN', s.REMIND_IN_HOUR === undefined ? '8' : s.REMIND_IN_HOUR],
+   ['OUT', s.REMIND_OUT_HOUR === undefined ? '17' : s.REMIND_OUT_HOUR]].forEach(([type, hour]) => {
+    if (hour === '' || !isFinite(Number(hour))) return;
+    const start = Number(hour) * 60;
+    if (mins < start || mins > start + 90) return;            // only in the 90 min after the set time
+    const flag = 'remind:' + type + ':' + today;
+    if (props.getProperty(flag)) return;
+    props.setProperty(flag, '1');
+    sendReminders_(type, today, s);
+  });
+}
+
+function sendReminders_(type, today, s) {
+  ensureDayWithLock_(today);
+  const sh = SS.getSheetByName('Daily');
+  const n = sh.getLastRow();
+  const day = {};
+  if (n >= 2) {
+    const start = Math.max(2, n - 3000);
+    sh.getRange(start, 1, n - start + 1, 5).getValues().forEach(r => {
+      if (dateKey_(r[0]) === today && String(r[1]).trim()) day[String(r[1]).trim()] = { in: r[3], out: r[4] };
+    });
+  }
+  const link = s.APP_URL ? '\n\nOpen the app: ' + s.APP_URL : '';
+  activeEmployees_().forEach(e => {
+    if (!e.email || e.email.indexOf('@') < 0) return;
+    const d = day[e.code] || {};
+    const due = type === 'IN' ? !d.in : (d.in && !d.out);
+    if (!due) return;
+    const subject = type === 'IN' ? 'Reminder: you have not checked in today' : 'Reminder: you have not checked out today';
+    const body = 'Hi ' + e.name + ',\n\n' +
+      (type === 'IN' ? 'Our records show no check-in for you today (' + today + '). Please check in from the Attendance app when you arrive at work.'
+                     : 'You checked in today at ' + fmtTime_(d.in) + ' but there is no check-out yet. Please remember to check out from the Attendance app before you leave work.') +
+      link + '\n\nThis is an automatic message.';
+    try {
+      MailApp.sendEmail({ to: e.email, subject: subject, body: body, name: 'Attendance' });
+      log_({ code: e.code, name: e.name }, 'REMIND_' + type, 'SENT', e.email, {}, {});
+    } catch (err) {
+      log_({ code: e.code, name: e.name }, 'REMIND_' + type, 'FAILED', String(err.message || err), {}, {});
+    }
+  });
+}
+
+// Menu: send a test reminder to the admin email to check it arrives
+function testReminderEmail() {
+  const to = getSettings_().ADMIN_EMAIL || Session.getActiveUser().getEmail();
+  MailApp.sendEmail({ to: to, subject: 'Reminder: you have not checked in today (TEST)',
+    body: 'This is a test of the attendance reminder email.', name: 'Attendance' });
+  SpreadsheetApp.getUi().alert('Test reminder sent to ' + to);
 }
 
 function buildMonthlyPrompt() {
@@ -593,7 +663,8 @@ function onOpen() {
     .addItem('Build monthly sheet (choose month)…', 'buildMonthlyPrompt')
     .addItem('Reset phone for selected employee', 'unbindSelected')
     .addItem('Email today\'s report now', 'emailDailyReport')
-    .addItem('Turn on automatic updates (hourly + 11 PM email)', 'installAutomation')
+    .addItem('Turn on automatic updates (month sheet, reminders, 11 PM email)', 'installAutomation')
+    .addItem('Send a test reminder email to me', 'testReminderEmail')
     .addItem('Show QR screen link', 'showKioskKey')
     .addToUi();
 }
