@@ -25,7 +25,9 @@ const DEFAULT_SETTINGS = [
   ['WEEKLY_OFF', '5', 'Weekly day off: 0=Sun 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri 6=Sat'],
   ['QR_WINDOW_SEC', '30', 'QR code changes every N seconds'],
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
-  ['ADMIN_EMAIL', '', 'Daily Excel report goes here (optional)'],
+  ['ADMIN_EMAIL', '', 'Admin email (test reminder; report too if REPORT_EMAIL is empty)'],
+  ['REPORT_EMAIL', '', 'Daily attendance/absence Excel report goes to this email (comma-separate for more)'],
+  ['REPORT_TIME', '10:30', 'Time the daily report is sent (24h, e.g. 10:30). Empty = off'],
   ['REMIND_IN_HOUR', '8', 'Email employees who have not checked in by this hour (24h). Empty = off'],
   ['REMIND_OUT_HOUR', '17', 'Email employees who checked in but not out by this hour (24h). Empty = off'],
   ['APP_URL', '', 'Link to the app, included in reminder emails (optional)'],
@@ -447,14 +449,13 @@ function hourlyJob() {
   buildMonthlySheet(ym);
 }
 
-// Installs the hourly month-sheet update and the 11 PM job (month sheet + optional email).
+// Installs the hourly month-sheet update and the 15-minute job (reminders + daily report).
 function installAutomation() {
   ScriptApp.getProjectTriggers()
     .filter(t => ['hourlyJob', 'emailDailyReport', 'reminderJob'].indexOf(t.getHandlerFunction()) >= 0)
     .forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('hourlyJob').timeBased().everyHours(1).create();
   ScriptApp.newTrigger('reminderJob').timeBased().everyMinutes(15).create();
-  ScriptApp.newTrigger('emailDailyReport').timeBased().everyDays(1).atHour(23).create();
   const emp = SS.getSheetByName('Employees');
   if (!String(emp.getRange(1, 8).getValue()).trim()) emp.getRange(1, 8).setValue('Email').setFontWeight('bold').setBackground('#E6F4F1');
 }
@@ -472,9 +473,20 @@ function reminderJob() {
   const s = getSettings_();
   const now = new Date();
   const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
+  dropOldReportTrigger_();
   if (isOffDay_(today)) return;
   const mins = Number(Utilities.formatDate(now, TZ(), 'H')) * 60 + Number(Utilities.formatDate(now, TZ(), 'm'));
   const props = PropertiesService.getScriptProperties();
+  // daily report at REPORT_TIME (default 10:30), in the sheet's time zone
+  const rt = String(s.REPORT_TIME === undefined ? '10:30' : s.REPORT_TIME).match(/^(\d{1,2})(?:[:.](\d{2}))?/);
+  if (rt) {
+    const start = Number(rt[1]) * 60 + Number(rt[2] || 0);
+    const flag = 'report:' + today;
+    if (mins >= start && mins <= start + 90 && !props.getProperty(flag)) {
+      props.setProperty(flag, '1');
+      try { emailDailyReport(); } catch (err) { console.error(err); }
+    }
+  }
   [['IN', s.REMIND_IN_HOUR === undefined ? '8' : s.REMIND_IN_HOUR],
    ['OUT', s.REMIND_OUT_HOUR === undefined ? '17' : s.REMIND_OUT_HOUR]].forEach(([type, hour]) => {
     if (hour === '' || !isFinite(Number(hour))) return;
@@ -485,6 +497,13 @@ function reminderJob() {
     props.setProperty(flag, '1');
     sendReminders_(type, today, s);
   });
+}
+
+// The old version emailed the report from a daily trigger in the script's own time zone
+// (it arrived around noon). Remove that trigger so the report is only sent at REPORT_TIME.
+function dropOldReportTrigger_() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'emailDailyReport')
+    .forEach(t => ScriptApp.deleteTrigger(t));
 }
 
 function sendReminders_(type, today, s) {
@@ -629,9 +648,15 @@ function findDaily_(date, code) {
 let SETTINGS_ = null;   // read once per request
 function getSettings_() {
   if (SETTINGS_) return SETTINGS_;
-  const v = SS.getSheetByName('Settings').getDataRange().getValues();
+  const rg = SS.getSheetByName('Settings').getDataRange();
+  const v = rg.getValues();
+  let dv = null;   // typed times like 10:30 become Date values: use the text shown in the cell
   const o = {};
-  for (let i = 1; i < v.length; i++) o[String(v[i][0]).trim()] = String(v[i][1]).trim();
+  for (let i = 1; i < v.length; i++) {
+    let val = v[i][1];
+    if (val instanceof Date) val = (dv = dv || rg.getDisplayValues())[i][1];
+    o[String(v[i][0]).trim()] = String(val).trim();
+  }
   return (SETTINGS_ = o);
 }
 
@@ -663,7 +688,7 @@ function onOpen() {
     .addItem('Build monthly sheet (choose month)…', 'buildMonthlyPrompt')
     .addItem('Reset phone for selected employee', 'unbindSelected')
     .addItem('Email today\'s report now', 'emailDailyReport')
-    .addItem('Turn on automatic updates (month sheet, reminders, 11 PM email)', 'installAutomation')
+    .addItem('Turn on automatic updates (month sheet, reminders, daily report)', 'installAutomation')
     .addItem('Send a test reminder email to me', 'testReminderEmail')
     .addItem('Show QR screen link', 'showKioskKey')
     .addToUi();
@@ -685,14 +710,16 @@ function showKioskKey() {
     '\nOpen on the office screen:\n.../kiosk.html?key=' + getSettings_().KIOSK_KEY);
 }
 
-// Emails today's Daily rows as an .xlsx file
+// Emails today's Daily rows (so far) as an .xlsx file to REPORT_EMAIL (or ADMIN_EMAIL)
 function emailDailyReport() {
-  try { buildMonthlySheet(); } catch (e) { console.error(e); }   // nightly refresh of this month's sheet
-  const to = getSettings_().ADMIN_EMAIL;
+  const s = getSettings_();
+  const to = s.REPORT_EMAIL || s.ADMIN_EMAIL;
   if (!to) return;
   const today = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM-dd');
+  const asOf = Utilities.formatDate(new Date(), TZ(), 'HH:mm');
+  ensureDayWithLock_(today);
   const src = SS.getSheetByName('Daily').getDataRange().getValues();
-  const rows = [src[0]].concat(src.slice(1).filter(r =>
+  const rows = [src[0]].concat(src.slice(1).filter(r => String(r[1]).trim() &&
     (r[0] instanceof Date ? Utilities.formatDate(r[0], TZ(), 'yyyy-MM-dd') : String(r[0])) === today));
   // add absent employees
   const present = new Set(rows.slice(1).map(r => String(r[1]).trim()));
@@ -703,12 +730,16 @@ function emailDailyReport() {
 
   const tmp = SpreadsheetApp.create('Attendance ' + today);
   const sh = tmp.getSheets()[0];
-  sh.getRange(1, 1, rows.length, rows[0].length).setValues(rows.map(r => r.map(c => c instanceof Date ? Utilities.formatDate(c, TZ(), 'HH:mm') : c)));
+  sh.getRange(1, 1, rows.length, rows[0].length).setValues(rows.map(r => r.map((c, j) => c instanceof Date ? Utilities.formatDate(c, TZ(), j === 0 ? 'yyyy-MM-dd' : 'HH:mm') : c)));
   SpreadsheetApp.flush();
   const url = 'https://docs.google.com/spreadsheets/d/' + tmp.getId() + '/export?format=xlsx';
   const blob = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } })
     .getBlob().setName('Attendance-' + today + '.xlsx');
-  MailApp.sendEmail(to, 'Attendance report ' + today, 'Attached is today\'s attendance report.', { attachments: [blob] });
+  const absent = rows.slice(1).filter(r => r[3] === 'Absent').length;
+  MailApp.sendEmail(to, 'Attendance report ' + today + ' (as of ' + asOf + ')',
+    'Attached is today\'s attendance report as of ' + asOf + '.\n\nChecked in: ' + (rows.length - 1 - absent) +
+    '\nAbsent / not checked in yet: ' + absent + '\n\nThis is an automatic message.',
+    { attachments: [blob], name: 'Attendance' });
   DriveApp.getFileById(tmp.getId()).setTrashed(true);
 }
 
