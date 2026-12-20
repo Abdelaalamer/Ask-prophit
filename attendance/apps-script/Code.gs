@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = [
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
   ['ADMIN_EMAIL', '', 'Admin email (test reminder; report too if REPORT_EMAIL is empty)'],
   ['REPORT_EMAIL', '', 'Daily attendance/absence Excel report goes to this email (comma-separate for more)'],
+  ['MONTHLY_EMAIL', '', 'Finished month sheet (Excel) is emailed here on the 1st of each month'],
   ['REPORT_TIME', '10:30', 'Time the daily report is sent (24h, e.g. 10:30). Empty = off'],
   ['REMIND_IN_HOUR', '8', 'Email employees who have not checked in by this hour (24h). Empty = off'],
   ['REMIND_OUT_HOUR', '17', 'Email employees who checked in but not out by this hour (24h). Empty = off'],
@@ -445,8 +446,43 @@ function prevMonth_(ym) {
 function hourlyJob() {
   const now = new Date();
   const ym = Utilities.formatDate(now, TZ(), 'yyyy-MM');
-  if (Number(Utilities.formatDate(now, TZ(), 'd')) <= 2) buildMonthlySheet(prevMonth_(ym));
+  const day = Number(Utilities.formatDate(now, TZ(), 'd'));
+  if (day <= 2) buildMonthlySheet(prevMonth_(ym));
   buildMonthlySheet(ym);
+  // on the 1st, from 9:00, email last month's finished sheet once
+  const props = PropertiesService.getScriptProperties();
+  const flag = 'monthly:' + prevMonth_(ym);
+  if (day === 1 && Number(Utilities.formatDate(now, TZ(), 'H')) >= 9 && getSettings_().MONTHLY_EMAIL && !props.getProperty(flag)) {
+    props.setProperty(flag, '1');
+    try { emailMonthlySheet_(prevMonth_(ym)); } catch (e) { console.error(e); }
+  }
+}
+
+// Emails one month sheet as an .xlsx file to MONTHLY_EMAIL
+function emailMonthlySheet_(ym) {
+  const to = getSettings_().MONTHLY_EMAIL;
+  if (!to) throw new Error('Add MONTHLY_EMAIL in the Settings sheet first');
+  const name = monthSheetName_(ym);
+  let src = SS.getSheetByName(name);
+  if (!src) { buildMonthlySheet(ym); src = SS.getSheetByName(name); }
+  const tmp = SpreadsheetApp.create('Attendance ' + name);
+  const copy = src.copyTo(tmp).setName(name);
+  tmp.getSheets().filter(sh => sh.getSheetId() !== copy.getSheetId()).forEach(sh => tmp.deleteSheet(sh));
+  SpreadsheetApp.flush();
+  const url = 'https://docs.google.com/spreadsheets/d/' + tmp.getId() + '/export?format=xlsx';
+  const blob = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } })
+    .getBlob().setName('Attendance-' + name.replace(/ /g, '-') + '.xlsx');
+  MailApp.sendEmail(to, 'Monthly attendance ' + name, 'Attached is the attendance sheet for ' + name +
+    '.\n\nThis is an automatic message.', { attachments: [blob], name: 'Attendance' });
+  DriveApp.getFileById(tmp.getId()).setTrashed(true);
+}
+
+// Menu: email the current month's sheet now (to test, or to send mid-month)
+function emailMonthlySheetNow() {
+  const ym = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM');
+  buildMonthlySheet(ym);
+  emailMonthlySheet_(ym);
+  SpreadsheetApp.getUi().alert('Sent ' + monthSheetName_(ym) + ' to ' + getSettings_().MONTHLY_EMAIL);
 }
 
 // Installs the hourly month-sheet update and the 15-minute job (reminders + daily report).
@@ -688,6 +724,7 @@ function onOpen() {
     .addItem('Build monthly sheet (choose month)…', 'buildMonthlyPrompt')
     .addItem('Reset phone for selected employee', 'unbindSelected')
     .addItem('Email today\'s report now', 'emailDailyReport')
+    .addItem('Email this month\'s sheet now', 'emailMonthlySheetNow')
     .addItem('Turn on automatic updates (month sheet, reminders, daily report)', 'installAutomation')
     .addItem('Send a test reminder email to me', 'testReminderEmail')
     .addItem('Show QR screen link', 'showKioskKey')
