@@ -222,7 +222,7 @@ code,.ref{font-family:var(--font-ui);font-size:.8em;direction:ltr;unicode-bidi:i
 <body>
 <header class="top">
   <div class="top-in">
-    <a class="brand" href="#ask"><b>إسأل النبي <span class="saw">ﷺ</span></b><span>قاعدة المعرفة · حتى الدفعة 34</span></a>
+    <a class="brand" href="#ask"><b>إسأل النبي <span class="saw">ﷺ</span></b><span id="kbver">قاعدة المعرفة · حتى الدفعة 232</span></a>
     <form class="searchbox" id="sf" role="search">
       <input id="q" type="search" placeholder="ابحث: الإنصات، حاطب، H-BKH-4890، T26…" autocomplete="off" aria-label="البحث في قاعدة المعرفة">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -267,6 +267,7 @@ if(window.KB_EXTRA){ const X=window.KB_EXTRA, by={}; DATA.docs.forEach(d=>{ by[d
   (X.docs||[]).forEach(d=>{ if(!by[d.code]){ DATA.docs.push(d); by[d.code]=d; } });
   DATA.batch=X.batch; DATA.date=X.date; if(by[X.lastReport]) DATA.lastReport=X.lastReport; }
 const DOCS = DATA.docs;
+(function(){ var e=document.getElementById('kbver'); if(e) e.textContent='قاعدة المعرفة · حتى الدفعة '+DATA.batch; })();
 const DOC_BY_CODE = {};
 DOCS.forEach((d,i)=>{ d.i=i; DOC_BY_CODE[d.code.toUpperCase()]=d; });
 const SECTIONS = [];
