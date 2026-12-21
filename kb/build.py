@@ -38,7 +38,10 @@ for b,p in batches:
 codes=[d['code'] for d in docs]
 assert len(codes)==len(set(codes))
 LB=max(b for b,_ in batches)
-X={'batch':str(LB),'date':'16 ديسمبر 2026','lastReport':'RP-%d'%LB,'docs':docs,'appends':appends}
+import datetime
+_M=['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر']
+_d=datetime.date.today()
+X={'batch':str(LB),'date':'%d %s %d'%(_d.day,_M[_d.month-1],_d.year),'lastReport':'RP-%d'%LB,'docs':docs,'appends':appends}
 js='/* إضافات قاعدة المعرفة: الدفعات 35 إلى %d */'%LB+'\nwindow.KB_EXTRA='+json.dumps(X,ensure_ascii=False)+';\n'
 open(os.path.join(ROOT,'kb-extra.js'),'w',encoding='utf-8').write(js)
 from collections import Counter
