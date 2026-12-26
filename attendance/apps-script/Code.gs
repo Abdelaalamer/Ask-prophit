@@ -472,17 +472,26 @@ function emailMonthlySheet_(ym) {
   const url = 'https://docs.google.com/spreadsheets/d/' + tmp.getId() + '/export?format=xlsx';
   const blob = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } })
     .getBlob().setName('Attendance-' + name.replace(/ /g, '-') + '.xlsx');
-  MailApp.sendEmail(to, 'Monthly attendance ' + name, 'Attached is the attendance sheet for ' + name +
-    '.\n\nThis is an automatic message.', { attachments: [blob], name: 'Attendance' });
-  DriveApp.getFileById(tmp.getId()).setTrashed(true);
+  try {
+    MailApp.sendEmail(to, 'Monthly attendance ' + name, 'Attached is the attendance sheet for ' + name +
+      '.\n\nThis is an automatic message.', { attachments: [blob], name: 'Attendance' });
+    log_({ code: '', name: name }, 'MONTHLY_EMAIL', 'SENT', to, {}, {});
+  } catch (err) {
+    log_({ code: '', name: name }, 'MONTHLY_EMAIL', 'FAILED', String(err.message || err), {}, {});
+    throw err;
+  } finally { DriveApp.getFileById(tmp.getId()).setTrashed(true); }
 }
 
 // Menu: email the current month's sheet now (to test, or to send mid-month)
 function emailMonthlySheetNow() {
   const ym = Utilities.formatDate(new Date(), TZ(), 'yyyy-MM');
-  buildMonthlySheet(ym);
-  emailMonthlySheet_(ym);
-  SpreadsheetApp.getUi().alert('Sent ' + monthSheetName_(ym) + ' to ' + getSettings_().MONTHLY_EMAIL);
+  const ui = SpreadsheetApp.getUi();
+  try {
+    buildMonthlySheet(ym);
+    emailMonthlySheet_(ym);
+    ui.alert('Sent ' + monthSheetName_(ym) + ' to ' + getSettings_().MONTHLY_EMAIL +
+      '\n\nIf it does not arrive in a few minutes, check Junk/Spam, then ask IT to allow emails from this Gmail address.');
+  } catch (e) { ui.alert('Could not send: ' + (e.message || e)); }
 }
 
 // Installs the hourly month-sheet update and the 15-minute job (reminders + daily report).
@@ -510,6 +519,7 @@ function reminderJob() {
   const now = new Date();
   const today = Utilities.formatDate(now, TZ(), 'yyyy-MM-dd');
   dropOldReportTrigger_();
+  tidySentMail_();
   if (isOffDay_(today)) return;
   const mins = Number(Utilities.formatDate(now, TZ(), 'H')) * 60 + Number(Utilities.formatDate(now, TZ(), 'm'));
   const props = PropertiesService.getScriptProperties();
@@ -540,6 +550,24 @@ function reminderJob() {
 function dropOldReportTrigger_() {
   ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'emailDailyReport')
     .forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+// Keeps the sender's Gmail tidy: reminder emails are moved to Trash (they never pile up in Sent),
+// and daily/monthly report emails are filed under the Gmail label (folder) "Attendance Reports".
+const REPORT_LABEL = 'Attendance Reports';
+function tidySentMail_() {
+  try {
+    const me = String(Session.getEffectiveUser().getEmail() || '').toLowerCase();
+    GmailApp.search('in:sent subject:"Reminder: you have not" newer_than:7d', 0, 100).forEach(t =>
+      t.getMessages().forEach(m => {
+        if (!m.isInTrash() && /^Reminder: you have not/.test(m.getSubject()) &&
+            (!me || m.getFrom().toLowerCase().indexOf(me) >= 0)) m.moveToTrash();
+      }));
+    const label = GmailApp.getUserLabelByName(REPORT_LABEL) || GmailApp.createLabel(REPORT_LABEL);
+    const reports = GmailApp.search('in:sent (subject:"Attendance report" OR subject:"Monthly attendance") -label:"' +
+      REPORT_LABEL + '" newer_than:40d', 0, 100);
+    if (reports.length) label.addToThreads(reports);
+  } catch (e) { console.error('tidySentMail_: ' + (e.message || e)); }
 }
 
 function sendReminders_(type, today, s) {
@@ -777,6 +805,7 @@ function emailDailyReport() {
     'Attached is today\'s attendance report as of ' + asOf + '.\n\nChecked in: ' + (rows.length - 1 - absent) +
     '\nAbsent / not checked in yet: ' + absent + '\n\nThis is an automatic message.',
     { attachments: [blob], name: 'Attendance' });
+  log_({ code: '', name: '' }, 'DAILY_REPORT', 'SENT', to, {}, {});
   DriveApp.getFileById(tmp.getId()).setTrashed(true);
 }
 
