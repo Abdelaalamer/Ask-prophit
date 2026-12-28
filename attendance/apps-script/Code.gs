@@ -21,7 +21,7 @@ const DEFAULT_SETTINGS = [
   ['MAX_ACCURACY_M', '100', 'Reject if GPS accuracy is worse than this'],
   ['REQUIRE_QR', 'FALSE', 'TRUE = employee must scan the rotating QR on the office screen'],
   ['QR_MAX_ACCURACY_M', '3000', 'When QR is on, accept coarse location up to this'],
-  ['SELF_RELINK_LIMIT', '3', 'Max times an employee can move to a new phone by himself in 30 days (0 = admin only)'],
+  ['SELF_RELINK_LIMIT', '10', 'Max times an employee can move to a new phone by himself in 30 days (0 = admin only)'],
   ['WEEKLY_OFF', '5', 'Weekly day off: 0=Sun 1=Mon 2=Tue 3=Wed 4=Thu 5=Fri 6=Sat'],
   ['QR_WINDOW_SEC', '30', 'QR code changes every N seconds'],
   ['MIN_GAP_MIN', '2', 'Ignore repeated punches within N minutes'],
@@ -110,7 +110,7 @@ function register_(req) {
     if (emp.device && emp.device !== dev) {
       // Self-service move to a new phone / lost app data:
       // allowed only from inside the workplace, and a limited number of times.
-      const limit = s.SELF_RELINK_LIMIT === undefined || s.SELF_RELINK_LIMIT === '' ? 3 : Number(s.SELF_RELINK_LIMIT);
+      const limit = s.SELF_RELINK_LIMIT === undefined || s.SELF_RELINK_LIMIT === '' ? 10 : Number(s.SELF_RELINK_LIMIT);
       const recent = recentRelinks_(sh.getRange(emp.row, 7).getValue());
       if (limit <= 0 || recent.length >= limit) {
         log_(emp, 'RELINK', 'REJECTED', 'Self re-link limit reached', {}, req);
@@ -691,7 +691,9 @@ function findEmployee_(code) {
 
 function findByDevice_(dev) {
   const v = SS.getSheetByName('Employees').getDataRange().getValues();
-  for (let i = 1; i < v.length; i++) if (String(v[i][3]).trim() === dev) return { code: String(v[i][0]).trim() };
+  // inactive (old / left) employee rows do not block a phone
+  for (let i = 1; i < v.length; i++)
+    if (String(v[i][3]).trim() === dev && isTrue_(v[i][4])) return { code: String(v[i][0]).trim() };
   return null;
 }
 
@@ -767,7 +769,9 @@ function unbindSelected() {
   if (r < 2) return;
   sh.getRange(r, 4).setValue('');
   sh.getRange(r, 6).setValue('');
-  SpreadsheetApp.getUi().alert('Phone reset. The employee can now register from the new phone.');
+  sh.getRange(r, 7).setValue('');   // also clears the self re-link counter
+  SpreadsheetApp.getUi().alert('Phone reset for ' + sh.getRange(r, 2).getValue() +
+    '. He can now open the app and enter his ID and PIN again (same ID, no new number needed).');
 }
 
 function showKioskKey() {
